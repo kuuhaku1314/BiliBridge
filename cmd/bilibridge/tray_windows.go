@@ -4,12 +4,15 @@ import (
 	_ "embed"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"runtime"
 	"unsafe"
 
 	"bilibridge/internal/potplayer"
 	"golang.org/x/sys/windows"
 )
+
+//go:generate windres --target=pe-x86-64 --input-format=rc --output-format=coff --input=bilibridge.rc --output=bilibridge_windows_amd64.syso
 
 //go:embed bilibridge.ico
 var trayIconBytes []byte
@@ -136,7 +139,8 @@ func runTray(d *desktop) error {
 			if lp == 0x0205 || lp == 0x0202 {
 				cfg := d.settings()
 				startupEnabled := desktopStartupEnabled()
-				switch trayMenu(w, cfg, d.hasSession(), startupEnabled) {
+				command := trayMenu(w, cfg, d.hasSession(), startupEnabled)
+				switch command {
 				case 1:
 					cfg.Danmaku = !cfg.Danmaku
 				case 2:
@@ -156,12 +160,14 @@ func runTray(d *desktop) error {
 						showDesktopError(w, "无法设置开机自启。"+err.Error())
 					}
 					return 0
+				case opacityCommand + 20, opacityCommand + 40, opacityCommand + 60, opacityCommand + 80, opacityCommand + 100:
+					cfg.DanmakuOpacity = int(command) - opacityCommand
 				default:
 					return 0
 				}
 				if err := d.setSettings(cfg); err != nil {
 					showDesktopError(w, err.Error())
-				} else {
+				} else if command >= 2 && command <= 4 {
 					dirty = true
 					applyParser(w)
 					applyAlbums(w)
@@ -224,6 +230,8 @@ func runTray(d *desktop) error {
 	}
 }
 
+const opacityCommand = 100
+
 func trayMenu(window uintptr, cfg desktopConfig, signedIn, startupEnabled bool) uintptr {
 	menu, _, _ := trayUser.NewProc("CreatePopupMenu").Call()
 	if menu == 0 {
@@ -248,6 +256,19 @@ func trayMenu(window uintptr, cfg desktopConfig, signedIn, startupEnabled bool) 
 			flags = 8
 		}
 		appendMenu.Call(menu, flags, uintptr(i+1), uintptr(unsafe.Pointer(winText(item.title))))
+	}
+	opacityMenu, _, _ := trayUser.NewProc("CreatePopupMenu").Call()
+	if opacityMenu != 0 {
+		for percent := 100; percent >= 20; percent -= 20 {
+			var flags uintptr
+			if percent == cfg.DanmakuOpacity {
+				flags = 8
+			}
+			appendMenu.Call(opacityMenu, flags, uintptr(opacityCommand+percent), uintptr(unsafe.Pointer(winText(fmt.Sprintf("%d%%", percent)))))
+		}
+		if ok, _, _ := appendMenu.Call(menu, 0x10, opacityMenu, uintptr(unsafe.Pointer(winText("弹幕不透明度")))); ok == 0 {
+			trayUser.NewProc("DestroyMenu").Call(opacityMenu)
+		}
 	}
 	appendMenu.Call(menu, 0x0800, 0, 0)
 	var startupFlags uintptr

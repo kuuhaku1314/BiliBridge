@@ -89,3 +89,28 @@ func TestPlaybackClockPausesAndResetsAfterSeek(t *testing.T) {
 		t.Fatalf("clock did not resume from the seek target, got %v", got)
 	}
 }
+
+func TestCommentMotionUsesElapsedTime(t *testing.T) {
+	start := time.Unix(1, 0)
+	var motion motionClock
+	motion.setPlaying(true, start)
+	motion.setPlaying(true, start.Add(500*time.Millisecond))
+	motion.setPlaying(false, start.Add(time.Second))
+	if got := motion.position(start.Add(5 * time.Second)); got != time.Second {
+		t.Fatalf("paused motion was %v, want 1s", got)
+	}
+	motion.setPlaying(true, start.Add(5*time.Second))
+	if got := motion.position(start.Add(6 * time.Second)); got != 2*time.Second {
+		t.Fatalf("resumed motion was %v, want 2s", got)
+	}
+}
+
+func TestLayoutScalesFontAndUsesRequestedArea(t *testing.T) {
+	const height, line = 2160, 50
+	if normal, small := (Layout{}).fontPixels(height, 144), (Layout{FontScale: 0.75}).fontPixels(height, 144); normal != 36 || small != 27 {
+		t.Fatalf("4K font sizes were %d and %d", normal, small)
+	}
+	if full, half := (Layout{}).rollingRows(height, line), (Layout{Area: 50}).rollingRows(height, line); full != 41 || half != 21 {
+		t.Fatalf("4K row counts were %d and %d", full, half)
+	}
+}

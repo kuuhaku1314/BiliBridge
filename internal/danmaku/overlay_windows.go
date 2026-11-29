@@ -17,7 +17,39 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const segmentDuration = 6 * time.Minute
+const (
+	segmentDuration = 6 * time.Minute
+	maxRows         = 64
+)
+
+type Layout struct {
+	Area      int     `json:"area"`
+	FontScale float64 `json:"fontScale"`
+}
+
+func (l Layout) fontPixels(height int32, dpi uintptr) int32 {
+	base := max(13*int32(dpi)/96, height/60)
+	if l.FontScale >= 0.5 && l.FontScale <= 2 {
+		return int32(float64(base)*l.FontScale + 0.5)
+	}
+	return base
+}
+
+func (l Layout) rollingRows(height, line int32) int {
+	area := l.Area
+	if area <= 0 || area > 100 {
+		area = 100
+	}
+	// Keep two rows available for fixed bottom comments.
+	space := min(height*int32(area)/100, height-2*line) - 8
+	return min(maxRows, max(1, int(space/line)))
+}
+
+func scrollDuration(width int32, dpi uintptr) time.Duration {
+	logicalWidth := float64(width) * 96 / float64(dpi)
+	seconds := min(18, max(5, 4+logicalWidth/230))
+	return time.Duration(seconds * float64(time.Second))
+}
 
 var (
 	user             = windows.NewLazySystemDLL("user32.dll")
@@ -120,17 +152,33 @@ type sprite struct {
 	item   bili.Danmaku
 	glyph  *glyph
 	row    int
+	start  time.Duration
 	expiry time.Duration
 }
 
 type glyph struct {
 	bitmap        uintptr
 	width, height int32
+	key           glyphKey
+	refs          int
 }
 
-func discardSprites(items []sprite) {
+type glyphKey struct {
+	text  string
+	color uint32
+}
+
+func (c *canvas) releaseGlyph(g *glyph) {
+	g.refs--
+	if g.refs == 0 {
+		delete(c.glyphs, g.key)
+		deleteObject.Call(g.bitmap)
+	}
+}
+
+func (c *canvas) discardSprites(items []sprite) {
 	for _, s := range items {
-		deleteObject.Call(s.glyph.bitmap)
+		c.releaseGlyph(s.glyph)
 	}
 }
 
@@ -158,9 +206,6 @@ func createWindow(owner uintptr) uintptr {
 	styles := uintptr(0x00080000 | 0x00000020 | 0x00000080 | 0x08000000) // layered, transparent, tool, no activate
 	window, _, _ := user.NewProc("CreateWindowExW").Call(styles, uintptr(unsafe.Pointer(className)),
 		uintptr(unsafe.Pointer(className)), 0x80000000, 0, 0, 1, 1, owner, 0, instance, 0)
-	if window != 0 {
-		user.NewProc("SetLayeredWindowAttributes").Call(window, 0, 0, 1) // LWA_COLORKEY
-	}
 	return window
 }
 
@@ -220,7 +265,10 @@ type canvas struct {
 	dc, bitmap, previous, font, previousFont uintptr
 	glyphDC, glyphFont                       uintptr
 	width, height, line, outline             int32
+	rollingRows                              int
+	crossing                                 time.Duration
 	dpi                                      uintptr
+	glyphs                                   map[glyphKey]*glyph
 	painted                                  [2]rectangle
 	placed, next                             []placement
 	blank                                    bool
@@ -244,7 +292,7 @@ func (c *canvas) close() {
 	*c = canvas{}
 }
 
-func (c *canvas) size(window, dpi uintptr, width, height int32) bool {
+func (c *canvas) size(window, dpi uintptr, width, height int32, layout Layout) bool {
 	if c.dc != 0 && width == c.width && height == c.height && dpi == c.dpi {
 		return true
 	}
@@ -270,18 +318,19 @@ func (c *canvas) size(window, dpi uintptr, width, height int32) bool {
 		return false
 	}
 	previous, _, _ := selectObject.Call(mem, bitmap)
-	scale := int32(dpi)
-	size := max(18*scale/96, min(36*scale/96, height/27))
+	size := layout.fontPixels(height, dpi)
 	outline := max(1, size/20)
 	face, _ := windows.UTF16PtrFromString("Microsoft YaHei UI")
 	font, _, _ := gdi.NewProc("CreateFontW").Call(uintptr(-size), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, uintptr(unsafe.Pointer(face)))
 	oldFont, _, _ := selectObject.Call(mem, font)
 	oldTextFont, _, _ := selectObject.Call(textDC, font)
 	setBkMode.Call(textDC, 1) // TRANSPARENT
+	line := size + size/3 + 2*outline
 	*c = canvas{
 		dc: mem, bitmap: bitmap, previous: previous, font: font, previousFont: oldFont,
 		glyphDC: textDC, glyphFont: oldTextFont, width: width, height: height, dpi: dpi,
-		line: size + size/3 + 2*outline, outline: outline, blank: true,
+		line: line, outline: outline, rollingRows: layout.rollingRows(height, line),
+		crossing: scrollDuration(width, dpi), glyphs: make(map[glyphKey]*glyph), blank: true,
 	}
 	return true
 }
@@ -289,12 +338,12 @@ func (c *canvas) size(window, dpi uintptr, width, height int32) bool {
 func (c *canvas) draw(window uintptr, active []sprite, now time.Duration) {
 	var occupied [2]rectangle
 	c.next = c.next[:0]
-	speed := float64(c.width) / 5
+	speed := float64(c.width) / c.crossing.Seconds()
 	for _, s := range active {
 		width := s.glyph.width
 		x, y := (c.width-width)/2, int32(4)+int32(s.row)*c.line
 		band := 0
-		offset := int32((now - s.item.At).Seconds() * speed)
+		offset := int32((now - s.start).Seconds() * speed)
 		switch s.item.Mode {
 		case 4:
 			y = c.height - int32(s.row+1)*c.line - 4
@@ -368,54 +417,66 @@ func (c *canvas) renderGlyph(text []uint16, extent point, rgb uint32) *glyph {
 	}
 	setTextColor.Call(c.glyphDC, uintptr((rgb&0xff)<<16|rgb&0xff00|rgb>>16))
 	textOut.Call(c.glyphDC, uintptr(pad), uintptr(pad), uintptr(unsafe.Pointer(&text[0])), count)
-	return &glyph{bitmap, w, h}
+	return &glyph{bitmap: bitmap, width: w, height: h}
 }
 
-func (c *canvas) add(items []sprite, item bili.Danmaku) []sprite {
-	text, err := windows.UTF16FromString(item.Text)
-	if err != nil {
-		return items
-	}
+func (c *canvas) add(items []sprite, item bili.Danmaku, start time.Duration) []sprite {
+	key := glyphKey{text: item.Text, color: item.Color}
+	image := c.glyphs[key]
+	var text []uint16
 	var extent point
-	textSize.Call(c.dc, uintptr(unsafe.Pointer(&text[0])), uintptr(len(text)-1), uintptr(unsafe.Pointer(&extent)))
-	width := extent.x + 2*(c.outline+2)
-	if width > c.width || extent.x <= 0 || extent.y <= 0 {
-		return items
+	var width int32
+	if image != nil {
+		width = image.width
+	} else {
+		var err error
+		text, err = windows.UTF16FromString(item.Text)
+		if err != nil {
+			return items
+		}
+		textSize.Call(c.dc, uintptr(unsafe.Pointer(&text[0])), uintptr(len(text)-1), uintptr(unsafe.Pointer(&extent)))
+		width = extent.x + 2*(c.outline+2)
+		if width > c.width || extent.x <= 0 || extent.y <= 0 {
+			return items
+		}
 	}
-	rows := min(10, max(1, int(c.height/(3*c.line))))
-	dwell := 5*time.Second + time.Duration(float64(5*time.Second)*float64(width)/float64(c.width))
+	rows := c.rollingRows
+	dwell := c.crossing + time.Duration(float64(c.crossing)*float64(width)/float64(c.width))
 	if item.Mode == 4 || item.Mode == 5 {
 		rows, dwell = 2, 4*time.Second
 	}
+	var busy [maxRows]bool
+	for _, s := range items {
+		if s.row >= rows || busy[s.row] || s.expiry <= start {
+			continue
+		}
+		if s.item.Mode == 4 || item.Mode == 4 {
+			busy[s.row] = s.item.Mode == item.Mode
+		} else {
+			gap := time.Duration(float64(c.crossing) * float64(s.glyph.width+42) / float64(c.width))
+			busy[s.row] = s.item.Mode == 5 || item.Mode == 5 || (s.item.Mode == 6) != (item.Mode == 6) || start-s.start < gap
+		}
+	}
 	for row := 0; row < rows; row++ {
-		busy := false
-		for _, s := range items {
-			if s.row != row || s.expiry <= item.At {
-				continue
-			}
-			sFixed, itemFixed := s.item.Mode == 4 || s.item.Mode == 5, item.Mode == 4 || item.Mode == 5
-			if s.item.Mode == 4 || item.Mode == 4 {
-				busy = s.item.Mode == item.Mode
-			} else {
-				gap := time.Duration(float64(5*time.Second) * float64(s.glyph.width+42) / float64(c.width))
-				busy = sFixed || itemFixed || (s.item.Mode == 6) != (item.Mode == 6) || item.At-s.item.At < gap
-			}
-			if busy {
-				break
-			}
+		if busy[row] {
+			continue
 		}
-		if !busy {
-			if glyph := c.renderGlyph(text, extent, item.Color); glyph != nil {
-				return append(items, sprite{item, glyph, row, item.At + dwell})
+		if image == nil {
+			image = c.renderGlyph(text, extent, item.Color)
+			if image == nil {
+				return items
 			}
-			return items
+			image.key = key
+			c.glyphs[key] = image
 		}
+		image.refs++
+		return append(items, sprite{item, image, row, start, start + dwell})
 	}
 	return items
 }
 
-func Show(ctx context.Context, player potplayer.Window, mediaTitle string, width, height int,
-	enabled func() bool, fetch func(context.Context, int) ([]bili.Danmaku, error)) {
+func Show(ctx context.Context, player potplayer.Window, mediaTitle string, width, height int, layout Layout,
+	settings func() (enabled bool, opacity int), fetch func(context.Context, int) ([]bili.Danmaku, error)) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	runtime.LockOSThread()
@@ -436,19 +497,23 @@ func Show(ctx context.Context, player potplayer.Window, mediaTitle string, width
 	retry := make(map[int]time.Time)
 	results := make(chan segmentResult, 4)
 	var clock playbackClock
+	var motion motionClock
 	var last time.Duration
 	var nextGeometry time.Time
 	var nextRefresh time.Time
 	var screen display
+	var lastMotion time.Duration
 	var bounds rectangle
 	var items []sprite
-	defer func() { discardSprites(items) }()
+	defer func() { surface.discardSprites(items) }()
 	shown := false
 	const idlePeriod = time.Second / 30
 	period, refresh := idlePeriod, time.Second/60
 	frames := time.NewTicker(period)
 	defer frames.Stop()
 	show := user.NewProc("ShowWindow")
+	setLayered := user.NewProc("SetLayeredWindowAttributes")
+	lastOpacity := -1
 	setPos := user.NewProc("SetWindowPos")
 	peek := user.NewProc("PeekMessageW")
 	dispatch := user.NewProc("DispatchMessageW")
@@ -459,8 +524,9 @@ func Show(ctx context.Context, player potplayer.Window, mediaTitle string, width
 		case <-ctx.Done():
 			return
 		case measured := <-positions:
+			motion.setPlaying(measured.status == potplayer.Playing, time.Now())
 			if clock.observe(measured) {
-				discardSprites(items)
+				surface.discardSprites(items)
 				items, last = nil, measured.at-250*time.Millisecond
 			}
 		case result := <-results:
@@ -471,7 +537,7 @@ func Show(ctx context.Context, player potplayer.Window, mediaTitle string, width
 				slices.SortStableFunc(result.items, func(a, b bili.Danmaku) int { return cmp.Compare(a.At, b.At) })
 				segments[result.index] = result.items
 			}
-		case <-frames.C:
+		case frameTime := <-frames.C:
 			now := time.Now()
 			var msg message
 			for {
@@ -490,7 +556,8 @@ func Show(ctx context.Context, player potplayer.Window, mediaTitle string, width
 				}
 			}
 			fg, _, _ := foreground.Call()
-			visible := enabled() && fg == owner && clock.lastSample.status != potplayer.Stopped && !clock.lastSample.when.IsZero()
+			enabled, opacity := settings()
+			visible := enabled && fg == owner && clock.lastSample.status != potplayer.Stopped && !clock.lastSample.when.IsZero()
 			wantedPeriod := idlePeriod
 			if visible && clock.lastSample.status == potplayer.Playing {
 				wantedPeriod = refresh
@@ -504,14 +571,19 @@ func Show(ctx context.Context, player potplayer.Window, mediaTitle string, width
 					show.Call(window, 0)
 					shown = false
 				}
-				discardSprites(items)
+				surface.discardSprites(items)
 				items, last = nil, clock.position(now)-250*time.Millisecond
 				continue
 			}
-			at := clock.position(now)
-			if at < last {
-				continue
+			if opacity != lastOpacity {
+				alpha := (min(100, max(20, opacity))*255 + 50) / 100
+				if ok, _, _ := setLayered.Call(window, 0, uintptr(alpha), 3); ok != 0 { // LWA_COLORKEY | LWA_ALPHA
+					lastOpacity = opacity
+				}
 			}
+			at := clock.position(now)
+			movingAt := max(lastMotion, motion.position(frameTime))
+			lastMotion = movingAt
 			index := 1 + int(max(0, at)/segmentDuration)
 			for key := range segments {
 				if key < index-1 || key > index+1 {
@@ -550,9 +622,9 @@ func Show(ctx context.Context, player potplayer.Window, mediaTitle string, width
 					dpi = 96
 				}
 				if w != surface.width || h != surface.height || dpi != surface.dpi {
-					discardSprites(items)
+					surface.discardSprites(items)
 					items, last = nil, at-250*time.Millisecond
-					if !surface.size(window, dpi, w, h) {
+					if !surface.size(window, dpi, w, h, layout) {
 						continue
 					}
 				}
@@ -563,15 +635,15 @@ func Show(ctx context.Context, player potplayer.Window, mediaTitle string, width
 				}
 			}
 			items = slices.DeleteFunc(items, func(s sprite) bool {
-				if s.expiry > at {
+				if s.expiry > movingAt {
 					return false
 				}
-				deleteObject.Call(s.glyph.bitmap)
+				surface.releaseGlyph(s.glyph)
 				return true
 			})
 			prev := 1 + int(max(0, last)/segmentDuration)
-			if _, ok := segments[index]; !ok {
-				surface.draw(window, items, at)
+			if _, ok := segments[index]; !ok || at < last {
+				surface.draw(window, items, movingAt)
 				continue
 			}
 			for i := max(prev, index-1); i <= index; i++ {
@@ -582,12 +654,12 @@ func Show(ctx context.Context, player potplayer.Window, mediaTitle string, width
 						break
 					}
 					if at-item.At <= 700*time.Millisecond {
-						items = surface.add(items, item)
+						items = surface.add(items, item, movingAt)
 					}
 				}
 			}
 			last = at
-			surface.draw(window, items, at)
+			surface.draw(window, items, movingAt)
 		}
 	}
 }

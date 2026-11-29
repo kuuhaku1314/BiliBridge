@@ -14,6 +14,29 @@ type playbackClock struct {
 	speed        float64
 }
 
+// motionClock advances only with elapsed time while the player is running.
+// Video timestamps schedule new comments without repositioning active ones.
+type motionClock struct {
+	elapsed time.Duration
+	since   time.Time
+}
+
+func (c *motionClock) position(now time.Time) time.Duration {
+	if c.since.IsZero() {
+		return c.elapsed
+	}
+	return c.elapsed + max(0, now.Sub(c.since))
+}
+
+func (c *motionClock) setPlaying(playing bool, now time.Time) {
+	if playing && c.since.IsZero() {
+		c.since = now
+	} else if !playing && !c.since.IsZero() {
+		c.elapsed = c.position(now)
+		c.since = time.Time{}
+	}
+}
+
 func (c *playbackClock) position(now time.Time) time.Duration {
 	if c.lastSample.status != potplayer.Playing {
 		return max(0, c.origin)

@@ -1,4 +1,4 @@
-const videoPage = /^\/(video\/BV[0-9A-Za-z]{10}|bangumi\/play\/ep[0-9]+)\/?$/;
+const videoPage = /^\/(video\/BV[0-9A-Za-z]{10}|bangumi\/play\/(ep|ss)[1-9][0-9]{0,18})\/?$/;
 const liveRoomPage = /^\/[1-9][0-9]{0,18}\/?$/;
 const liveOrigin = location.origin === "https://live.bilibili.com";
 let pendingFrame = 0;
@@ -47,6 +47,31 @@ function selectedLiveQuality(player, video) {
   const labels = [["杜比", 30000], ["4K", 20000], ["2K", 15000], ["原画", 10000], ["蓝光", 400],
     ["超清", 250], ["高清", 150], ["流畅", 80]];
   return labels.find(([name]) => label.toUpperCase().includes(name))?.[1];
+}
+
+function playbackRef(page) {
+  if (!/^\/bangumi\/play\/ss[0-9]+\/?$/.test(location.pathname)) return page;
+  const episode = document.querySelector('link[rel="canonical"]')?.href;
+  return /^https:\/\/www\.bilibili\.com\/bangumi\/play\/ep[1-9][0-9]{0,18}\/?$/.test(episode) ? episode : page;
+}
+
+function readDanmakuSettings() {
+  try {
+    const settings = JSON.parse(localStorage.getItem("bpx_player_profile"))?.dmSetting;
+    if (!settings) return {};
+    // The current player groups fixed comments under one switch. Older profiles can store them separately.
+    const fixed = typeof settings.typeTopBottom === "boolean" ? settings.typeTopBottom : undefined;
+    return {
+      danmakuBlock: {
+        scroll: settings.typeScroll === false,
+        top: (fixed ?? settings.typeTop) === false,
+        bottom: (fixed ?? settings.typeBottom) === false
+      },
+      danmakuLayout: {area: settings.dmarea, fontScale: settings.fontsize}
+    };
+  } catch {
+    return {};
+  }
 }
 
 function addPotPlayerButton() {
@@ -101,7 +126,8 @@ function addPotPlayerButton() {
     status.textContent = "正在打开…";
     try {
       const result = await chrome.runtime.sendMessage({
-        action: "play", ref: pageAtClick, at: live ? 0 : (video?.currentTime || 0), ...source
+        action: "play", ref: live ? pageAtClick : playbackRef(pageAtClick), at: live ? 0 : (video?.currentTime || 0),
+        ...source, ...(live ? {} : readDanmakuSettings())
       });
       if (!result?.ok) {
         status.textContent = result?.error || "BiliBridge 未返回播放结果";

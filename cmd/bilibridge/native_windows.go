@@ -14,15 +14,25 @@ import (
 	"os"
 	"os/exec"
 	"time"
+
+	"bilibridge/internal/danmaku"
 )
 
 type bridgeRequest struct {
-	Action  string  `json:"action"`
-	Ref     string  `json:"ref,omitempty"`
-	At      float64 `json:"at,omitempty"`
-	Quality int     `json:"quality,omitempty"`
-	Codec   int     `json:"codec,omitempty"`
-	Cookie  string  `json:"cookie,omitempty"`
+	Action        string         `json:"action"`
+	Ref           string         `json:"ref,omitempty"`
+	At            float64        `json:"at,omitempty"`
+	Quality       int            `json:"quality,omitempty"`
+	Codec         int            `json:"codec,omitempty"`
+	Cookie        string         `json:"cookie,omitempty"`
+	DanmakuBlock  danmakuBlock   `json:"danmakuBlock,omitempty"`
+	DanmakuLayout danmaku.Layout `json:"danmakuLayout,omitempty"`
+}
+
+type danmakuBlock struct {
+	Scroll bool `json:"scroll"`
+	Top    bool `json:"top"`
+	Bottom bool `json:"bottom"`
 }
 
 type bridgeReply struct {

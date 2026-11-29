@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -12,8 +13,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,18 +29,19 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-var supportedPage = regexp.MustCompile(`^/(video/BV[0-9A-Za-z]{10}|bangumi/play/ep[0-9]+)/?$`)
+var supportedPage = regexp.MustCompile(`^/(video/BV[0-9A-Za-z]{10}|bangumi/play/(ep|ss)[1-9][0-9]{0,18})/?$`)
 
 type desktop struct {
 	ctx    context.Context
 	stream *stream.Server
 
-	mu       sync.RWMutex
-	cfg      desktopConfig
-	client   *bili.Client
-	liveOpen *liveOpening
-	hlsKey   string
-	hlsOnce  sync.Once
+	mu           sync.RWMutex
+	cfg          desktopConfig
+	client       *bili.Client
+	liveOpen     *liveOpening
+	webPlaylists map[string]*webPlaylist
+	hlsKey       string
+	hlsOnce      sync.Once
 
 	webMu     sync.Mutex
 	webCancel context.CancelFunc
@@ -199,6 +203,8 @@ func (d *desktop) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		d.serveCatalog(w, r, route, cfg.baseURL())
 	case r.Method == http.MethodGet && strings.HasPrefix(route, "item/"):
 		d.serveAlbumMedia(w, r, strings.TrimPrefix(route, "item/"), cfg)
+	case (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.HasPrefix(route, "parts/"):
+		d.serveWebPart(w, r, strings.TrimPrefix(route, "parts/"))
 	case cfg.Live && (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.HasPrefix(route, "live-stream/"):
 		d.serveLive(w, r, strings.TrimPrefix(route, "live-stream/"))
 	case cfg.Live && (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.HasPrefix(route, "live-hls/"):
@@ -263,8 +269,17 @@ func (d *desktop) play(requestCtx context.Context, request bridgeRequest) bridge
 	client := d.account(request.Cookie)
 	ctx, cancel := context.WithCancel(d.ctx)
 	stop := context.AfterFunc(requestCtx, cancel)
-	m, err := prepare(ctx, d.stream, client, u.String(), "", time.Minute, desktopPrefs(request.Quality, request.Codec), true)
+	defer stop()
+	list, err := client.ResolvePlaylist(ctx, u.String())
+	if err != nil {
+		cancel()
+		return bridgeReply{Error: err.Error()}
+	}
+	prefs := desktopPrefs(request.Quality, request.Codec)
+	partCtx, stopPart := context.WithCancel(ctx)
+	m, err := prepareMedia(partCtx, d.stream, client, list.Items[list.Start], "", time.Minute, prefs, true)
 	if err != nil || !stop() {
+		stopPart()
 		cancel()
 		if err == nil {
 			d.stream.Forget(m.URL)
@@ -273,9 +288,15 @@ func (d *desktop) play(requestCtx context.Context, request bridgeRequest) bridge
 		return bridgeReply{Error: err.Error()}
 	}
 	var requested, adopted bool
+	var playlistPath string
+	var playlist *webPlaylist
 	defer func() {
 		if !adopted {
+			stopPart()
 			cancel()
+			if playlistPath != "" {
+				return // The registered playlist releases its active part on cancellation.
+			}
 			if requested {
 				go d.releaseWebMedia(m.URL)
 			} else {
@@ -290,6 +311,21 @@ func (d *desktop) play(requestCtx context.Context, request bridgeRequest) bridge
 	at := time.Duration(max(0, min(request.At, max(0, m.Duration.Seconds()-1))) * float64(time.Second))
 	mediaURL, _ := url.Parse(m.URL)
 	name := path.Base(mediaURL.Path)
+	if len(list.Items) > 1 {
+		playlist = &webPlaylist{
+			ctx: ctx, client: client, items: list.Items, prefs: prefs, block: request.DanmakuBlock,
+			layout: request.DanmakuLayout,
+			active: list.Start, current: m, stopPart: stopPart,
+		}
+		id := rand.Text()
+		playlistPath, err = playlist.writeFile(d.settings().baseURL() + "/parts/" + id)
+		if err != nil {
+			return bridgeReply{Error: "无法写入 PotPlayer 播放列表"}
+		}
+		defer os.Remove(playlistPath)
+		d.registerWebPlaylist(id, playlist)
+		name = playlistText.Replace(m.Title)
+	}
 	old, err := pauseCurrentPlayer(requestCtx, ctx)
 	defer func() {
 		if !adopted {
@@ -299,7 +335,12 @@ func (d *desktop) play(requestCtx context.Context, request bridgeRequest) bridge
 	if err != nil {
 		return bridgeReply{Error: err.Error()}
 	}
-	if err := potplayer.OpenTracks(exe, m.URL, m.AudioURL); err != nil {
+	if playlistPath != "" {
+		err = potplayer.OpenMedia(exe, playlistPath)
+	} else {
+		err = potplayer.OpenTracks(exe, m.URL, m.AudioURL)
+	}
+	if err != nil {
 		return bridgeReply{Error: err.Error()}
 	}
 	requested = true
@@ -316,7 +357,12 @@ func (d *desktop) play(requestCtx context.Context, request bridgeRequest) bridge
 		d.webCancel()
 	}
 	d.webCancel, adopted = cancel, true
-	go d.watchWebMedia(ctx, window, name, m.URL, cancel)
+	if playlist != nil {
+		go watchWebPlayback(ctx, window, playlist.matchesTitle, 15*time.Second, cancel)
+	} else {
+		context.AfterFunc(ctx, func() { d.releaseWebMedia(m.URL) })
+		go watchWebPlayback(ctx, window, func(title string) bool { return strings.Contains(title, name) }, 2*time.Second, cancel)
+	}
 	// Let PotPlayer finish opening both inputs before seeking.
 	waitForPlayback := old.paused && old.window == window && strings.Contains(old.title, name)
 	var initial time.Duration
@@ -335,7 +381,7 @@ func (d *desktop) play(requestCtx context.Context, request bridgeRequest) bridge
 		case <-time.After(120 * time.Millisecond):
 		}
 	}
-	go d.overlay(ctx, client, m, window, name)
+	go d.overlay(partCtx, client, m, window, name, request.DanmakuBlock, request.DanmakuLayout)
 	if at > initial+200*time.Millisecond || at < initial-2*time.Second {
 		// A seek can be processed even if the window message times out while
 		// the player buffers. Check the resulting position before reporting it.
@@ -357,8 +403,7 @@ func (d *desktop) play(requestCtx context.Context, request bridgeRequest) bridge
 	}
 }
 
-func (d *desktop) watchWebMedia(ctx context.Context, window potplayer.Window, name, mediaURL string, cancel context.CancelFunc) {
-	defer d.releaseWebMedia(mediaURL)
+func watchWebPlayback(ctx context.Context, window potplayer.Window, matches func(string) bool, grace time.Duration, cancel context.CancelFunc) {
 	defer cancel()
 	pid := window.PID()
 	lastMatch := time.Now()
@@ -372,9 +417,9 @@ func (d *desktop) watchWebMedia(ctx context.Context, window potplayer.Window, na
 			if pid == 0 || window.PID() != pid {
 				return
 			}
-			if strings.Contains(window.Title(), name) {
+			if matches(window.Title()) {
 				lastMatch = now
-			} else if now.Sub(lastMatch) >= 2*time.Second {
+			} else if now.Sub(lastMatch) >= grace {
 				return
 			}
 		}
@@ -519,19 +564,39 @@ func (d *desktop) albumItem(bvid string, separateAudio bool) (preparedMedia, err
 		defer stop()
 		window, err := potplayer.FindPlaybackWindow(wait, 0, m.Title)
 		if err == nil {
-			d.overlay(ctx, client, m, window, m.Title)
+			d.overlay(ctx, client, m, window, m.Title, danmakuBlock{}, danmaku.Layout{})
 		}
 	}()
 	return m, nil
 }
 
-func (d *desktop) overlay(ctx context.Context, client *bili.Client, m preparedMedia, w potplayer.Window, title string) {
-	danmaku.Show(ctx, w, title, m.Video.Width, m.Video.Height,
-		func() bool { return d.settings().Danmaku },
+func (b danmakuBlock) excludes(item bili.Danmaku) bool {
+	switch item.Mode {
+	case 1, 2, 3:
+		return b.Scroll
+	case 4:
+		return b.Bottom
+	case 5:
+		return b.Top
+	default:
+		return false
+	}
+}
+
+func (d *desktop) overlay(ctx context.Context, client *bili.Client, m preparedMedia, w potplayer.Window, title string, block danmakuBlock, layout danmaku.Layout) {
+	danmaku.Show(ctx, w, title, m.Video.Width, m.Video.Height, layout,
+		func() (bool, int) {
+			cfg := d.settings()
+			return cfg.Danmaku, cfg.DanmakuOpacity
+		},
 		func(ctx context.Context, segment int) ([]bili.Danmaku, error) {
 			if time.Duration(segment-1)*6*time.Minute > m.Duration {
 				return nil, nil
 			}
-			return client.DanmakuSegment(ctx, m.CID, m.AID, segment)
+			items, err := client.DanmakuSegment(ctx, m.CID, m.AID, segment)
+			if block != (danmakuBlock{}) {
+				items = slices.DeleteFunc(items, block.excludes)
+			}
+			return items, err
 		})
 }

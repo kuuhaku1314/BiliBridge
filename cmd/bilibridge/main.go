@@ -137,6 +137,10 @@ func prepare(ctx context.Context, srv *stream.Server, c *bili.Client, ref, ffmpe
 	if err != nil {
 		return preparedMedia{}, err
 	}
+	return prepareMedia(ctx, srv, c, media, ffmpeg, prefetch, prefs, separateAudio)
+}
+
+func prepareMedia(ctx context.Context, srv *stream.Server, c *bili.Client, media bili.Media, ffmpeg string, prefetch time.Duration, prefs bili.Prefs, separateAudio bool) (preparedMedia, error) {
 	info, err := c.MediaPlayURL(ctx, media)
 	if err != nil {
 		return preparedMedia{}, err

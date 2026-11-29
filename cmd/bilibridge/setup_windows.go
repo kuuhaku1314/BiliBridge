@@ -100,17 +100,18 @@ func setDesktopStartup(enabled bool) error {
 }
 
 type desktopConfig struct {
-	Key      string `json:"key"`
-	Danmaku  bool   `json:"danmaku"`
-	Home     bool   `json:"home"`
-	Favorite bool   `json:"favorites"`
-	Live     bool   `json:"live"`
+	Key            string `json:"key"`
+	Danmaku        bool   `json:"danmaku"`
+	DanmakuOpacity int    `json:"danmakuOpacity"`
+	Home           bool   `json:"home"`
+	Favorite       bool   `json:"favorites"`
+	Live           bool   `json:"live"`
 }
 
 func dataDir() string { return filepath.Join(os.Getenv("LOCALAPPDATA"), "BiliBridge") }
 
 func loadConfig(create bool) (desktopConfig, error) {
-	cfg := desktopConfig{Danmaku: true, Home: true, Favorite: true, Live: true}
+	cfg := desktopConfig{Danmaku: true, DanmakuOpacity: 100, Home: true, Favorite: true, Live: true}
 	data, err := os.ReadFile(filepath.Join(dataDir(), "settings.json"))
 	if errors.Is(err, os.ErrNotExist) && create {
 		cfg.Key = rand.Text()
@@ -120,6 +121,9 @@ func loadConfig(create bool) (desktopConfig, error) {
 		return cfg, err
 	}
 	err = json.Unmarshal(data, &cfg)
+	if cfg.DanmakuOpacity < 20 || cfg.DanmakuOpacity > 100 {
+		cfg.DanmakuOpacity = 100
+	}
 	if err == nil && (len(cfg.Key) != 26 || strings.ContainsAny(cfg.Key, "/\\?#")) {
 		err = errors.New("BiliBridge 的本机配置密钥无效")
 	}

@@ -1,7 +1,7 @@
 const hostName = "com.bilibridge.desktop";
 const cookieURL = "https://api.bilibili.com/";
 const names = ["SESSDATA", "buvid3", "buvid4"];
-const videoPage = /^\/(video\/BV[0-9A-Za-z]{10}|bangumi\/play\/ep[0-9]+)\/?$/;
+const videoPage = /^\/(video\/BV[0-9A-Za-z]{10}|bangumi\/play\/(ep|ss)[1-9][0-9]{0,18})\/?$/;
 const liveRoomPage = /^\/[1-9][0-9]{0,18}\/?$/;
 const qualities = new Set([6, 16, 32, 64, 74, 80, 112, 116, 120, 125, 126, 127]);
 const codecs = new Set([7, 12, 13]);
@@ -96,12 +96,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const cookie = await readCookie(storeId);
       const quality = message.quality;
       const validQuality = liveRoom ? Number.isInteger(quality) && quality > 0 && quality <= 30000 : qualities.has(quality);
+      const block = message.action === "play" && !liveRoom ? message.danmakuBlock : undefined;
+      const layout = message.action === "play" && !liveRoom ? message.danmakuLayout : undefined;
       sendResponse(await chrome.runtime.sendNativeMessage(hostName, {
         action: message.action,
         ref: ref.href,
         at: Number.isFinite(message.at) ? Math.max(0, message.at) : 0,
         quality: validQuality ? quality : 0,
         codec: codecs.has(message.codec) ? message.codec : 0,
+        danmakuBlock: block ? {scroll: block.scroll === true, top: block.top === true, bottom: block.bottom === true} : undefined,
+        danmakuLayout: layout ? {
+          area: Number.isFinite(layout.area) && layout.area >= 0 && layout.area <= 100 ? Math.round(layout.area) : 0,
+          fontScale: Number.isFinite(layout.fontScale) && layout.fontScale >= 0.5 && layout.fontScale <= 2 ? layout.fontScale : 0
+        } : undefined,
         cookie
       }));
     } catch (error) {

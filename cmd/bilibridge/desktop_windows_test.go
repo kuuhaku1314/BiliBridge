@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -14,6 +15,57 @@ import (
 type liveTestTransport func(*http.Request) (*http.Response, error)
 
 func (f liveTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestWebDanmakuBlockMatchesPlaybackTypes(t *testing.T) {
+	for _, test := range []struct {
+		payload string
+		blocked string
+	}{
+		{`{"action":"play"}`, ""},
+		{`{"danmakuBlock":{"scroll":true}}`, "123"},
+		{`{"danmakuBlock":{"top":true}}`, "5"},
+		{`{"danmakuBlock":{"bottom":true}}`, "4"},
+		{`{"danmakuBlock":{"scroll":true,"top":true,"bottom":true}}`, "12345"},
+	} {
+		var request bridgeRequest
+		if err := json.Unmarshal([]byte(test.payload), &request); err != nil {
+			t.Fatal(err)
+		}
+		for mode := 1; mode <= 6; mode++ {
+			want := strings.ContainsRune(test.blocked, '0'+rune(mode))
+			if request.DanmakuBlock.excludes(bili.Danmaku{Mode: mode}) != want {
+				t.Errorf("block filter %s for mode %d, want excluded = %t", test.payload, mode, want)
+			}
+		}
+	}
+}
+
+func TestWebPlaylistPreservesOrderAndSelectedPart(t *testing.T) {
+	p := webPlaylist{active: 1, items: []bili.Media{
+		{CID: 10, Title: "合集 - P1 开头\r\n片段", DurationMS: 6000},
+		{CID: 20, Title: "合集 - P2 中间", DurationMS: 15000},
+		{CID: 30, Title: "合集 - P3 结尾", DurationMS: 8000},
+	}}
+	const base = "http://127.0.0.1:17863/test-key/parts/test-list"
+	file, err := p.writeFile(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(file)
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"\ufeffDAUMPLAYLIST", "playname=" + base + "/2.mpd", "topindex=1", "saveplaypos=0",
+		"1*file*" + base + "/1.mpd", "1*title*合集 - P1 开头  片段", "1*duration2*6000",
+		"2*file*" + base + "/2.mpd", "2*title*合集 - P2 中间", "2*duration2*15000",
+		"3*file*" + base + "/3.mpd", "3*title*合集 - P3 结尾", "3*duration2*8000", "",
+	}
+	if string(raw) != strings.Join(want, "\r\n") {
+		t.Fatalf("unexpected playlist:\n%s", raw)
+	}
+}
 
 func TestDesktopPlaybackQualityByEntryPoint(t *testing.T) {
 	info := bili.PlayInfo{Dash: &bili.Dash{
