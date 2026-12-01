@@ -23,6 +23,9 @@ func (b Box) Payload(buf []byte) []byte { return buf[b.Start+b.Header : b.End] }
 
 // Boxes parses the sibling boxes in buf[start:end].
 func Boxes(buf []byte, start, end int) ([]Box, error) {
+	if start < 0 || end < start || end > len(buf) {
+		return nil, fmt.Errorf("mp4: invalid box bounds [%d,%d)", start, end)
+	}
 	var out []Box
 	for off := start; off < end; {
 		if end-off < 8 {
@@ -41,7 +44,7 @@ func Boxes(buf []byte, start, end int) ([]Box, error) {
 			size = int64(binary.BigEndian.Uint64(buf[off+8:]))
 			hdr = 16
 		}
-		if size < int64(hdr) || int64(off)+size > int64(end) {
+		if size < int64(hdr) || size > int64(end-off) {
 			return nil, fmt.Errorf("mp4: box %q at %d has bad size %d", typ, off, size)
 		}
 		out = append(out, Box{Type: typ, Start: off, Header: hdr, End: off + int(size)})

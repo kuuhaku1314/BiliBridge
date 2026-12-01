@@ -1,11 +1,15 @@
 package bili
 
 import (
+	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type testTransport func(*http.Request) (*http.Response, error)
@@ -34,6 +38,81 @@ func TestFollowedLiveListsOnlyOnAirRooms(t *testing.T) {
 		rooms[0].Thumbnail() != "https://i0.hdslb.com/avatar.jpg" ||
 		rooms[1].ID != 11 || rooms[1].Thumbnail() != "https://i0.hdslb.com/room.jpg" {
 		t.Fatalf("unexpected followed rooms: %+v", rooms)
+	}
+}
+
+func TestMixedLiveRoomFallsBackAfterInvalidFLVMirrors(t *testing.T) {
+	const flv = "FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00"
+	for _, tc := range []struct {
+		name, hls string
+		validFLV  bool
+		stall     bool
+	}{
+		{name: "FLV preferred", hls: "/index.m3u8", validFLV: true},
+		{name: "HLS fallback", hls: "/index.m3u8"},
+		{name: "stalled FLV leaves time for HLS", hls: "/index.m3u8", stall: true},
+		{name: "FLV only", validFLV: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var flvReads, hlsReads atomic.Int32
+			cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/bad.flv":
+					flvReads.Add(1)
+					if tc.stall {
+						w.WriteHeader(http.StatusOK)
+						w.(http.Flusher).Flush()
+						<-r.Context().Done()
+						return
+					}
+					io.WriteString(w, "<html>mirror unavailable</html>")
+				case "/second.flv":
+					flvReads.Add(1)
+					if tc.validFLV {
+						io.WriteString(w, flv)
+					} else {
+						http.Error(w, "offline", http.StatusBadGateway)
+					}
+				case "/index.m3u8":
+					hlsReads.Add(1)
+					io.WriteString(w, "#EXTM3U\n")
+				}
+			}))
+			defer cdn.Close()
+			streams := fmt.Sprintf(`{"protocol_name":"http_stream","format":[{"format_name":"flv","codec":[{"base_url":"/bad.flv","url_info":[{"host":%q}]},{"base_url":"/second.flv","current_qn":400,"url_info":[{"host":%q}]}]}]}`, cdn.URL, cdn.URL)
+			if tc.hls != "" {
+				streams += fmt.Sprintf(`,{"protocol_name":"http_hls","format":[{"format_name":"ts","codec":[{"base_url":%q,"current_qn":250,"url_info":[{"host":%q}]}]}]}`, tc.hls, cdn.URL)
+			}
+			client := NewClient("")
+			client.HTTP.Transport = testTransport(func(*http.Request) (*http.Response, error) {
+				body := `{"code":0,"data":{"live_status":1,"playurl_info":{"playurl":{"stream":[` + streams + `]}}}}`
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			p, err := client.ResolveLive(ctx, 42, 10000)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.validFLV {
+				if p.HLSURL != cdn.URL+tc.hls || p.Quality != 250 {
+					t.Fatalf("expected HLS fallback, got %+v", p)
+				}
+				return
+			}
+			if p.HLSURL != "" || hlsReads.Load() != 0 || (tc.hls == "" && flvReads.Load() != 0) {
+				t.Fatalf("unexpected playback %+v; probed FLV=%d HLS=%d", p, flvReads.Load(), hlsReads.Load())
+			}
+			source, err := client.OpenLive(t.Context(), 42, 10000)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer source.Close()
+			body, err := io.ReadAll(source)
+			if err != nil || string(body) != flv || source.Quality != 400 {
+				t.Fatalf("expected complete FLV, got quality=%d body=%q err=%v", source.Quality, body, err)
+			}
+		})
 	}
 }
 

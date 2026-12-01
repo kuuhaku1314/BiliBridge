@@ -216,6 +216,27 @@ func openLiveSource(ctx context.Context, room int64, source liveSource) (*http.R
 		resp.Body.Close()
 		return nil, fmt.Errorf("live source: HTTP %d", resp.StatusCode)
 	}
+	// Some CDNs return an HTML error page with status 200. Validate the
+	// response we actually stream, including on a fresh lookup by PotPlayer.
+	signature := "FLV"
+	if source.hls {
+		signature = "#EXTM3U"
+	}
+	body := resp.Body
+	timer := time.AfterFunc(3*time.Second, func() { body.Close() })
+	var prefix [7]byte
+	_, err = io.ReadFull(body, prefix[:len(signature)])
+	if !timer.Stop() {
+		return nil, context.DeadlineExceeded
+	}
+	if err != nil || string(prefix[:len(signature)]) != signature {
+		body.Close()
+		return nil, errors.New("invalid live stream signature")
+	}
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(strings.NewReader(signature), body), body}
 	return resp, nil
 }
 
@@ -225,24 +246,38 @@ func (c *Client) ResolveLive(ctx context.Context, room int64, quality int) (Live
 	if err != nil {
 		return LivePlayback{}, err
 	}
-	if !sources[0].hls {
+	// FLV sources precede HLS. A pure FLV room needs no extra CDN probe.
+	if !sources[len(sources)-1].hls {
 		return LivePlayback{}, nil
 	}
+	// Reserve time for HLS even when several advertised FLV mirrors stall.
+	flvBudget := 4 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		flvBudget = min(flvBudget, time.Until(deadline)/2)
+	}
+	flvCtx, stopFLV := context.WithTimeout(ctx, flvBudget)
+	defer stopFLV()
 	for _, source := range sources {
-		// Bound both the connection and the read of the playlist signature.
-		probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		resp, err := openLiveSource(probeCtx, room, source)
-		var prefix [7]byte
-		if err == nil {
-			_, err = io.ReadFull(resp.Body, prefix[:])
-			resp.Body.Close()
+		parent := ctx
+		if !source.hls {
+			parent = flvCtx
 		}
+		if parent.Err() != nil {
+			continue
+		}
+		probeCtx, cancel := context.WithTimeout(parent, 3*time.Second)
+		resp, err := openLiveSource(probeCtx, room, source)
 		cancel()
-		if err == nil && string(prefix[:]) == "#EXTM3U" {
+		if err != nil {
+			continue
+		}
+		resp.Body.Close()
+		if source.hls {
 			return LivePlayback{HLSURL: resp.Request.URL.String(), Quality: source.quality, QualityLabel: source.label}, nil
 		}
+		return LivePlayback{Quality: source.quality, QualityLabel: source.label}, nil
 	}
-	return LivePlayback{}, errors.New("直播 HLS 线路暂时无法连接")
+	return LivePlayback{}, errors.New("直播线路暂时无法连接")
 }
 
 func (c *Client) OpenLive(ctx context.Context, room int64, quality int) (*LiveStream, error) {

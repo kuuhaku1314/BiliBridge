@@ -83,6 +83,10 @@ func ParseTrack(head []byte) (*Track, error) {
 		return nil, errors.New("mp4: track lacks tkhd")
 	}
 	p := tkhd.Payload(head)
+	// Also validate the duration field that Merge may later rescale.
+	if !validVersionedSize(p, 24, 36) {
+		return nil, errors.New("mp4: invalid tkhd")
+	}
 	t.TrackID = be.Uint32(p[fullBoxField(p, 8, 16):])
 
 	mvhd, ok := Find(head, t.Moov, "mvhd")
@@ -90,8 +94,16 @@ func ParseTrack(head []byte) (*Track, error) {
 		return nil, errors.New("mp4: moov lacks mvhd")
 	}
 	p = mvhd.Payload(head)
+	// The timescale and final next_track_ID must both be present.
+	if !validVersionedSize(p, 100, 112) {
+		return nil, errors.New("mp4: invalid mvhd")
+	}
 	t.MovieTimescale = be.Uint32(p[fullBoxField(p, 8, 16):])
 	return t, nil
+}
+
+func validVersionedSize(payload []byte, v0, v1 int) bool {
+	return len(payload) > 0 && (payload[0] == 0 && len(payload) >= v0 || payload[0] == 1 && len(payload) >= v1)
 }
 
 // sampleEntry returns the type of the first sample entry in trak's stsd.

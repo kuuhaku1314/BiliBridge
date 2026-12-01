@@ -1,20 +1,30 @@
 (() => {
   const sources = new Map();
-  const codecs = new WeakMap();
-  const owners = new WeakMap();
+  const sourceInfo = new WeakMap();
+  const bufferInfo = new WeakMap();
 
-  function rememberCodec(source, type) {
+  function infoFor(source) {
+    let info = sourceInfo.get(source);
+    if (!info) {
+      info = {codec: 0};
+      sourceInfo.set(source, info);
+    }
+    return info;
+  }
+
+  function rememberCodec(info, type) {
     const match = /\b(avc[13]|hev1|hvc1|av01)\./i.exec(type);
     if (!match) return;
     const codec = match[1].toLowerCase();
-    codecs.set(source, codec.startsWith("avc") ? 7 : codec === "av01" ? 13 : 12);
+    info.codec = codec.startsWith("avc") ? 7 : codec === "av01" ? 13 : 12;
   }
 
   const createObjectURL = URL.createObjectURL;
   URL.createObjectURL = function (object) {
     const url = createObjectURL.apply(this, arguments);
     if (object instanceof MediaSource) {
-      sources.set(url, object);
+      // A tab can switch videos repeatedly. Retain the codec, not the media buffers.
+      sources.set(url, infoFor(object));
       if (sources.size > 16) sources.delete(sources.keys().next().value);
     }
     return url;
@@ -23,8 +33,9 @@
   const addSourceBuffer = MediaSource.prototype.addSourceBuffer;
   MediaSource.prototype.addSourceBuffer = function (type) {
     const buffer = addSourceBuffer.apply(this, arguments);
-    owners.set(buffer, this);
-    rememberCodec(this, type);
+    const info = infoFor(this);
+    bufferInfo.set(buffer, info);
+    rememberCodec(info, type);
     return buffer;
   };
 
@@ -32,8 +43,8 @@
   if (changeType) {
     SourceBuffer.prototype.changeType = function (type) {
       const result = changeType.apply(this, arguments);
-      const source = owners.get(this);
-      if (source) rememberCodec(source, type);
+      const info = bufferInfo.get(this);
+      if (info) rememberCodec(info, type);
       return result;
     };
   }
@@ -54,7 +65,7 @@
     }
     video.dispatchEvent(new CustomEvent("bilibridge-source", {detail: {
       quality: Number(quality) || 0,
-      codec: codecs.get(sources.get(video.currentSrc)) || 0
+      codec: sources.get(video.currentSrc)?.codec || 0
     }}));
   }, true);
 })();

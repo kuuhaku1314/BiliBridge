@@ -157,6 +157,9 @@ func mergeMoov(video, audio *Track, audioID uint32) ([]byte, error) {
 				}
 				b := slices.Clone(e.Data(ah))
 				if renumber && (e.Type == "trex" || e.Type == "trep") {
+					if len(b)-e.Header < 8 {
+						return nil, fmt.Errorf("mp4: truncated %s", e.Type)
+					}
 					be.PutUint32(b[e.Header+4:], audioID)
 				}
 				mvex = append(mvex, b)
@@ -202,8 +205,18 @@ func fixAudioTrak(trak []byte, id uint32, renumber bool, to, from uint64) error 
 	}
 	if elst, ok := Find(trak, tb, "edts", "elst"); ok {
 		p := elst.Payload(trak)
-		n := int(be.Uint32(p[4:]))
-		for i := range n {
+		if !validVersionedSize(p, 8, 8) {
+			return errors.New("mp4: invalid elst")
+		}
+		entrySize := 12
+		if p[0] == 1 {
+			entrySize = 20
+		}
+		n := be.Uint32(p[4:])
+		if uint64(n) > uint64((len(p)-8)/entrySize) {
+			return errors.New("mp4: truncated elst entries")
+		}
+		for i := range int(n) {
 			if p[0] == 0 {
 				o := 8 + 12*i
 				be.PutUint32(p[o:], uint32(scale(uint64(be.Uint32(p[o:])), to, from)))
@@ -247,7 +260,11 @@ func PatchMoofTrackID(moof []byte, id uint32) error {
 		if !ok {
 			return errors.New("mp4: traf lacks tfhd")
 		}
-		be.PutUint32(tfhd.Payload(moof)[4:], id)
+		p := tfhd.Payload(moof)
+		if len(p) < 8 {
+			return errors.New("mp4: truncated tfhd")
+		}
+		be.PutUint32(p[4:], id)
 	}
 	return nil
 }

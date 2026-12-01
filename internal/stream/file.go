@@ -19,9 +19,18 @@ type File struct {
 	audio  *File
 }
 
+// SegmentBase initialization and index bytes, separate from the media payload.
+// Even a full 65,535-entry sidx occupies less than 1 MiB.
+const maxTrackHeadBytes = 32 << 20
+
 // NewFile reads the stream indexes and constructs a merged or video-only MP4.
 // indexEnd is the offset of the last byte of each stream's sidx.
 func NewFile(ctx context.Context, video, audio *Upstream, videoIndexEnd, audioIndexEnd int64, separateAudio bool) (*File, error) {
+	for _, end := range [...]int64{videoIndexEnd, audioIndexEnd} {
+		if end < 0 || end >= maxTrackHeadBytes {
+			return nil, fmt.Errorf("mp4: invalid track index end %d (head limit %d bytes)", end, maxTrackHeadBytes)
+		}
+	}
 	type result struct {
 		t   *mp4.Track
 		err error

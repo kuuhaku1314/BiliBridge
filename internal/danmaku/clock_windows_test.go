@@ -105,6 +105,60 @@ func TestCommentMotionUsesElapsedTime(t *testing.T) {
 	}
 }
 
+func TestPlaybackClockSchedulesCommentsAtPlayerSpeed(t *testing.T) {
+	start := time.Unix(0, 0)
+	var clock playbackClock
+	clock.observe(sample{0, start, potplayer.Playing})
+	var media, elapsed time.Duration
+	const interval = 100 * time.Millisecond
+	for _, rate := range []float64{2, 0.5, 1} {
+		for range 600 {
+			elapsed += interval
+			media += time.Duration(rate * float64(interval))
+			if clock.observe(sample{media, start.Add(elapsed), potplayer.Playing}) {
+				t.Fatal("continuous playback was classified as a seek")
+			}
+		}
+		drift := clock.position(start.Add(elapsed)) - media
+		if drift < -500*time.Millisecond || drift > 500*time.Millisecond {
+			t.Fatalf("at %gx playback comments are %v away from the media position", rate, drift)
+		}
+	}
+}
+
+func TestPlaybackClockQuantizedSamplesAndBursts(t *testing.T) {
+	start := time.Unix(0, 0)
+	var clock playbackClock
+	clock.observe(sample{0, start, potplayer.Playing})
+	for second := 1; second <= 15; second++ {
+		base := time.Duration(second-1) * time.Second
+		for tick := 1; tick <= 9; tick++ {
+			clock.observe(sample{base, start.Add(base + time.Duration(tick)*100*time.Millisecond), potplayer.Playing})
+		}
+		when := start.Add(base + time.Second)
+		clock.observe(sample{base + 500*time.Millisecond, when, potplayer.Playing})
+		clock.observe(sample{base + time.Second, when.Add(time.Millisecond), potplayer.Playing})
+		if clock.speed > 2 || (clock.position(when.Add(100*time.Millisecond))-time.Duration(second)*time.Second).Abs() > 600*time.Millisecond {
+			t.Fatalf("bursty 1x reporting produced runaway interpolation at second %d: %+v", second, clock)
+		}
+	}
+}
+
+func TestPlaybackClockSeeksAfterLongPause(t *testing.T) {
+	start := time.Unix(0, 0)
+	for _, status := range []potplayer.Status{potplayer.Paused, potplayer.Playing} {
+		var clock playbackClock
+		clock.observe(sample{time.Minute, start, potplayer.Paused})
+		clock.observe(sample{time.Minute, start.Add(time.Minute), potplayer.Paused})
+		if clock.observe(sample{time.Minute + time.Millisecond, start.Add(time.Minute + 500*time.Millisecond), potplayer.Paused}) {
+			t.Fatal("timestamp jitter while paused was classified as a seek")
+		}
+		if !clock.observe(sample{70 * time.Second, start.Add(time.Minute + time.Second), status}) {
+			t.Fatalf("the overlay must clear pre-seek comments even after a long pause (status %v)", status)
+		}
+	}
+}
+
 func TestLayoutScalesFontAndUsesRequestedArea(t *testing.T) {
 	const height, line = 2160, 50
 	if normal, small := (Layout{}).fontPixels(height, 144), (Layout{FontScale: 0.75}).fontPixels(height, 144); normal != 36 || small != 27 {

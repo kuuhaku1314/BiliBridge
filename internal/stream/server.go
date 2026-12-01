@@ -31,6 +31,20 @@ type publication struct {
 	mp4   *mp4Stream
 	audio *mp4Stream
 	use   *videoUse
+	reads context.Context
+	stop  context.CancelFunc
+}
+
+func newPublication(owner context.Context, file *File) (publication, context.Context) {
+	// Stop speculative reads when playback changes, but allow the old player
+	// graph to finish foreground requests until the desktop calls Forget.
+	reads, cancelReads := context.WithCancel(context.Background())
+	prefetch, cancelPrefetch := context.WithCancel(owner)
+	stop := func() {
+		cancelReads()
+		cancelPrefetch()
+	}
+	return publication{file: file, reads: reads, stop: stop}, prefetch
 }
 
 type videoUse struct {
@@ -52,11 +66,11 @@ func Listen(addr string) (*Server, error) {
 // AddMP4 publishes f with the given read-ahead window, or without read-ahead
 // when prefetch is zero. name is shown as the file name.
 func (s *Server) AddMP4(ctx context.Context, f *File, name string, prefetch time.Duration) string {
-	p := publication{file: f}
+	p, warmCtx := newPublication(ctx, f)
 	if prefetch > 0 {
-		p.mp4 = &mp4Stream{ctx: ctx, file: f, prefetch: prefetch}
+		p.mp4 = &mp4Stream{ctx: warmCtx, file: f, prefetch: prefetch}
 		if f.audio != nil {
-			p.audio = &mp4Stream{ctx: ctx, file: f.audio, prefetch: prefetch}
+			p.audio = &mp4Stream{ctx: warmCtx, file: f.audio, prefetch: prefetch}
 		}
 	}
 	id := s.publish(p)
@@ -84,11 +98,14 @@ func (s *Server) relatedURL(mediaURL, route, extension string) string {
 
 // AddHLS publishes a VOD playlist whose segments are remuxed by FFmpeg.
 func (s *Server) AddHLS(ctx context.Context, f *File, name, ffmpeg string, prefetch time.Duration) (string, error) {
-	hls, err := newHLS(ctx, f, ffmpeg, prefetch)
+	p, warmCtx := newPublication(ctx, f)
+	hls, err := newHLS(warmCtx, f, ffmpeg, prefetch)
 	if err != nil {
+		p.stop()
 		return "", err
 	}
-	id := s.publish(publication{file: f, hls: hls})
+	p.hls = hls
+	id := s.publish(p)
 	return fmt.Sprintf("%s/hls/%s/%s.m3u8", s.base, id, url.PathEscape(cleanName(name))), nil
 }
 
@@ -112,14 +129,16 @@ func (s *Server) WaitForVideoRead(ctx context.Context, mediaURL string) error {
 		return errors.New("not a published video URL")
 	}
 	s.mu.Lock()
-	use := s.files[id].use
+	p, ok := s.files[id]
 	s.mu.Unlock()
-	if use == nil {
+	if !ok {
 		return errors.New("video is no longer published")
 	}
 	select {
-	case <-use.read:
+	case <-p.use.read:
 		return nil
+	case <-p.reads.Done():
+		return errors.New("video is no longer published")
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -131,8 +150,12 @@ func (s *Server) Forget(mediaURL string) {
 		return
 	}
 	s.mu.Lock()
+	p, ok := s.files[id[1]]
 	delete(s.files, id[1])
 	s.mu.Unlock()
+	if ok {
+		p.stop()
+	}
 }
 
 // cleanName makes a title safe to use as a file name.
@@ -166,6 +189,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+
+	ctx, cancel := context.WithCancel(r.Context())
+	stopped := make(chan struct{})
+	disarm := context.AfterFunc(p.reads, func() {
+		cancel()
+		// Unblock a Write when the player still holds its old connection
+		// open but no longer consumes it.
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now())
+		close(stopped)
+	})
+	defer func() {
+		if !disarm() {
+			<-stopped
+		}
+		cancel()
+	}()
+	r = r.WithContext(ctx)
 
 	if parts[1] == "hls" {
 		p.hls.serve(w, r, parts[3])

@@ -6,6 +6,8 @@
 
 先安装 64 位 PotPlayer。从 [GitHub Releases](https://github.com/kuuhaku1314/BiliBridge/releases) 下载 `BiliBridge-*-windows-amd64.zip` 并完整解压。在解压后的目录中，双击 `bin/BiliBridgeDesktop.exe` 启动托盘程序。
 
+便携版 PotPlayer 可以放在当前用户有写权限的目录。如果 BiliBridge 提示找不到播放器，可以在 Windows 的「打开方式」里将 `.mp4` 或 `.mkv` 的默认应用设为该目录下的 `PotPlayerMini64.exe`，再试一次。首次安装 PotPlayer 专辑时需要能写入播放器的扩展和播放列表目录。
+
 <details>
 <summary>查看安装与使用流程图</summary>
 

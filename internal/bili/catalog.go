@@ -1,6 +1,7 @@
 package bili
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"maps"
@@ -62,10 +63,12 @@ func (c *Client) Favorites(ctx context.Context) ([]CatalogItem, error) {
 	if err != nil {
 		return nil, err
 	}
+	type folderPage struct {
+		ID     int64 `json:"id"`
+		oldest int64
+	}
 	var folders struct {
-		List []struct {
-			ID int64 `json:"id"`
-		} `json:"list"`
+		List []folderPage `json:"list"`
 	}
 	if err := c.get(ctx, "https://api.bilibili.com/x/v3/fav/folder/created/list-all?up_mid="+strconv.FormatInt(accountID, 10), &folders); err != nil {
 		return nil, err
@@ -73,9 +76,10 @@ func (c *Client) Favorites(ctx context.Context) ([]CatalogItem, error) {
 	const pageLimit = 20
 	const itemLimit = 200
 	byID := make(map[string]CatalogItem)
-	for page := 1; page <= pageLimit && len(byID) < itemLimit; page++ {
-		more := false
-		for _, folder := range folders.List {
+	active := folders.List
+	for page := 1; page <= pageLimit && len(active) > 0; page++ {
+		next := active[:0]
+		for _, folder := range active {
 			if folder.ID <= 0 {
 				continue
 			}
@@ -89,28 +93,35 @@ func (c *Client) Favorites(ctx context.Context) ([]CatalogItem, error) {
 			if err := c.get(ctx, "https://api.bilibili.com/x/v3/fav/resource/list?"+query.Encode(), &data); err != nil {
 				return nil, err
 			}
-			more = more || data.More
+			if data.More && len(data.Items) > 0 {
+				folder.oldest = data.Items[len(data.Items)-1].Added
+				next = append(next, folder)
+			}
 			for _, item := range uniqueVideos(data.Items) {
 				if old, ok := byID[item.BVID]; !ok || item.Added > old.Added {
 					byID[item.BVID] = item
 				}
 			}
 		}
-		if !more {
-			break
+		active = next
+		if len(active) > 0 && len(byID) >= itemLimit {
+			// A newer folder can still have entries ahead of the current 200th item.
+			cutoff := sortedFavorites(byID)[itemLimit-1].Added
+			active = slices.DeleteFunc(active, func(f folderPage) bool {
+				return f.oldest > 0 && f.oldest < cutoff
+			})
 		}
 	}
+	out := sortedFavorites(byID)
+	return out[:min(len(out), itemLimit)], nil
+}
+
+func sortedFavorites(byID map[string]CatalogItem) []CatalogItem {
 	out := slices.Collect(maps.Values(byID))
 	slices.SortFunc(out, func(a, b CatalogItem) int {
-		if a.Added > b.Added {
-			return -1
-		}
-		if a.Added < b.Added {
-			return 1
-		}
-		return 0
+		return cmp.Or(cmp.Compare(b.Added, a.Added), cmp.Compare(a.BVID, b.BVID))
 	})
-	return out[:min(len(out), itemLimit)], nil
+	return out
 }
 
 func uniqueVideos(items []CatalogItem) []CatalogItem {

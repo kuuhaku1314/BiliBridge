@@ -37,3 +37,61 @@ func TestWaitForVideoReadStartsOnlyAfterGet(t *testing.T) {
 		t.Fatalf("video read did not signal readiness: %v", err)
 	}
 }
+
+func TestForgetStopsInFlightPlaybackAndPrefetch(t *testing.T) {
+	const segmentBytes = 64 << 10
+	started, stopped := make(chan string, 2), make(chan string, 2)
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		part := r.Header.Get("Range")
+		started <- part
+		<-r.Context().Done()
+		stopped <- part
+	}))
+	defer origin.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s := &Server{base: "http://127.0.0.1:1", files: make(map[string]publication)}
+	f := &File{
+		Layout: &mp4.Layout{
+			Size: 2 * segmentBytes, Pieces: []mp4.Piece{{Size: 2 * segmentBytes}},
+			Segments: []mp4.Segment{{Size: segmentBytes, Duration: 5}, {Off: segmentBytes, Size: segmentBytes, Duration: 5}},
+		},
+		tracks: [2]*Upstream{NewUpstream("video", []string{origin.URL}, make(http.Header), nil)},
+	}
+	media := s.AddMP4(ctx, f, "movie", time.Minute)
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, media, nil)
+	req.Header.Set("Range", "bytes=0-65535")
+	done := make(chan struct{})
+	go func() {
+		s.ServeHTTP(httptest.NewRecorder(), req)
+		close(done)
+	}()
+	expectRanges := func(ch <-chan string) {
+		t.Helper()
+		ranges := make(map[string]bool)
+		for range 2 {
+			select {
+			case part := <-ch:
+				ranges[part] = true
+			case <-time.After(3 * time.Second):
+				t.Fatalf("timed out waiting for the two CDN requests: %v", ranges)
+			}
+		}
+		if !ranges["bytes=0-65535"] || !ranges["bytes=65536-131071"] {
+			t.Fatalf("unexpected CDN ranges %v", ranges)
+		}
+	}
+	expectRanges(started)
+	s.Forget(media)
+	expectRanges(stopped)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("retired playback handler did not return")
+	}
+	again := httptest.NewRecorder()
+	s.ServeHTTP(again, req)
+	if again.Code != http.StatusNotFound {
+		t.Fatalf("retired URL returned %d", again.Code)
+	}
+}

@@ -12,6 +12,14 @@ import (
 	"bilibridge/internal/mp4"
 )
 
+func TestNewFileRejectsInvalidIndexSizeBeforeFetching(t *testing.T) {
+	for _, end := range []int64{-1, maxTrackHeadBytes} {
+		if _, err := NewFile(t.Context(), nil, nil, 100, end, true); err == nil {
+			t.Fatalf("accepted invalid audio index end %d", end)
+		}
+	}
+}
+
 func TestWriteRangeLimitsAndReusesUpstreamRead(t *testing.T) {
 	var requests atomic.Int32
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

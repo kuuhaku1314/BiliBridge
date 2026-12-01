@@ -52,8 +52,10 @@ type desktop struct {
 
 type albumMedia struct {
 	preparedMedia
-	cancel context.CancelFunc
-	used   time.Time
+	ctx         context.Context
+	cancel      context.CancelFunc
+	stopOverlay context.CancelFunc
+	used        time.Time
 }
 
 func runDesktop() error {
@@ -527,47 +529,52 @@ func (d *desktop) serveAlbumMedia(w http.ResponseWriter, r *http.Request, name s
 func (d *desktop) albumItem(bvid string, separateAudio bool) (preparedMedia, error) {
 	d.albumMu.Lock()
 	defer d.albumMu.Unlock()
-	now := time.Now()
 	key := bvid
 	if separateAudio {
 		key += ":tracks"
 	}
-	if old, ok := d.media[key]; ok {
-		old.used = now
-		d.media[key] = old
-		return old.preparedMedia, nil
-	}
 	d.mu.RLock()
 	client := d.client
 	d.mu.RUnlock()
-	ctx, cancel := context.WithCancel(d.ctx)
-	m, err := prepare(ctx, d.stream, client, bvid, "", time.Minute, desktopPrefs(0, 0), separateAudio)
-	if err != nil {
-		cancel()
-		return preparedMedia{}, err
-	}
-	if len(d.media) >= 8 {
-		var oldest string
-		for k, item := range d.media {
-			if oldest == "" || item.used.Before(d.media[oldest].used) {
-				oldest = k
-			}
+	item, cached := d.media[key]
+	if !cached {
+		ctx, cancel := context.WithCancel(d.ctx)
+		m, err := prepare(ctx, d.stream, client, bvid, "", time.Minute, desktopPrefs(0, 0), separateAudio)
+		if err != nil {
+			cancel()
+			return preparedMedia{}, err
 		}
-		item := d.media[oldest]
-		item.cancel()
-		d.stream.Forget(item.URL)
-		delete(d.media, oldest)
+		if len(d.media) >= 8 {
+			var oldest string
+			for k, entry := range d.media {
+				if oldest == "" || entry.used.Before(d.media[oldest].used) {
+					oldest = k
+				}
+			}
+			entry := d.media[oldest]
+			entry.cancel()
+			d.stream.Forget(entry.URL)
+			delete(d.media, oldest)
+		}
+		item = albumMedia{preparedMedia: m, ctx: ctx, cancel: cancel}
+	} else {
+		item.stopOverlay()
 	}
-	d.media[key] = albumMedia{preparedMedia: m, cancel: cancel, used: now}
+	// The published stream can outlive its PotPlayer window. Each new open
+	// needs an overlay attached to that playback, including album cache hits.
+	overlayCtx, stopOverlay := context.WithCancel(item.ctx)
+	item.used, item.stopOverlay = time.Now(), stopOverlay
+	d.media[key] = item
 	go func() {
-		wait, stop := context.WithTimeout(ctx, 20*time.Second)
+		defer stopOverlay()
+		wait, stop := context.WithTimeout(overlayCtx, 20*time.Second)
 		defer stop()
-		window, err := potplayer.FindPlaybackWindow(wait, 0, m.Title)
+		window, err := potplayer.FindPlaybackWindow(wait, 0, item.Title)
 		if err == nil {
-			d.overlay(ctx, client, m, window, m.Title, danmakuBlock{}, danmaku.Layout{})
+			d.overlay(overlayCtx, client, item.preparedMedia, window, item.Title, danmakuBlock{}, danmaku.Layout{})
 		}
 	}()
-	return m, nil
+	return item.preparedMedia, nil
 }
 
 func (b danmakuBlock) excludes(item bili.Danmaku) bool {

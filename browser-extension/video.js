@@ -120,20 +120,21 @@ function addPotPlayerButton() {
     const video = player.querySelector("video");
     const source = live ? {quality: selectedLiveQuality(player, video)} : selectedSource(player, video);
     const pageAtClick = location.href;
+    const ref = live ? pageAtClick : playbackRef(pageAtClick);
     button.disabled = true;
     clearTimeout(statusTimer);
     status.hidden = false;
     status.textContent = "正在打开…";
     try {
       const result = await chrome.runtime.sendMessage({
-        action: "play", ref: live ? pageAtClick : playbackRef(pageAtClick), at: live ? 0 : (video?.currentTime || 0),
+        action: "play", ref, at: live ? 0 : (video?.currentTime || 0),
         ...source, ...(live ? {} : readDanmakuSettings())
       });
       if (!result?.ok) {
         status.textContent = result?.error || "BiliBridge 未返回播放结果";
         return;
       }
-      if (location.href === pageAtClick) {
+      if (location.href === pageAtClick && (live || playbackRef(location.href) === ref)) {
         video?.pause();
       }
       const codec = {7: "H.264", 12: "HEVC", 13: "AV1"}[result.codec];

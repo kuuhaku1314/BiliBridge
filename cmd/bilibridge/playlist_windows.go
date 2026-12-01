@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -83,6 +84,11 @@ func (d *desktop) serveWebPart(w http.ResponseWriter, r *http.Request, name stri
 		http.NotFound(w, r)
 		return
 	}
+	if r.Method == http.MethodHead {
+		// A player can probe other rows while the current graph is still playing.
+		w.Header().Set("Content-Type", "application/dash+xml")
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
 	m, err := playlist.part(ctx, d, page-1)
@@ -91,7 +97,15 @@ func (d *desktop) serveWebPart(w http.ResponseWriter, r *http.Request, name stri
 		http.Error(w, "该播放列表条目暂不可用", http.StatusBadGateway)
 		return
 	}
-	http.Redirect(w, r, d.stream.DASHURL(m.URL), http.StatusFound)
+	// Serve the manifest at the probed URL. Its track URLs are absolute.
+	manifestURL, err := url.Parse(d.stream.DASHURL(m.URL))
+	if err != nil {
+		http.Error(w, "无效的本地播放地址", http.StatusInternalServerError)
+		return
+	}
+	mediaRequest := r.Clone(r.Context())
+	mediaRequest.URL = manifestURL
+	d.stream.ServeHTTP(w, mediaRequest)
 }
 
 func (p *webPlaylist) matchesTitle(title string) bool {

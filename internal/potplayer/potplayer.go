@@ -16,28 +16,86 @@ import (
 	"time"
 	"unsafe"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
 const exeName = "PotPlayerMini64.exe"
 
+var openCommandExe = regexp.MustCompile(`(?i)^\s*(?:"([^"]+\.exe)"|([^"]+?\.exe)(?:\s|$))`)
+
+var assocQueryString = windows.NewLazySystemDLL("shlwapi.dll").NewProc("AssocQueryStringW")
+
+func associatedExecutable(extension string) string {
+	const assocstrExecutable = 2
+	ext, err := windows.UTF16PtrFromString(extension)
+	if err != nil {
+		return ""
+	}
+	var size uint32
+	// A nil output buffer returns S_FALSE and the required character count.
+	if hr, _, _ := assocQueryString.Call(0, assocstrExecutable, uintptr(unsafe.Pointer(ext)), 0, 0, uintptr(unsafe.Pointer(&size))); hr != 1 || size == 0 || size > 32768 {
+		return ""
+	}
+	buf := make([]uint16, size)
+	if hr, _, _ := assocQueryString.Call(0, assocstrExecutable, uintptr(unsafe.Pointer(ext)), 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size))); hr != 0 {
+		return ""
+	}
+	return windows.UTF16ToString(buf)
+}
+
+func registryValue(root registry.Key, subkey, name string) string {
+	k, err := registry.OpenKey(root, subkey, registry.QUERY_VALUE)
+	if err != nil {
+		return ""
+	}
+	defer k.Close()
+	value, kind, err := k.GetStringValue(name)
+	if err == nil && kind == registry.EXPAND_SZ {
+		value, err = registry.ExpandString(value)
+	}
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(value)
+}
+
+func executableFromCommand(command string) string {
+	match := openCommandExe.FindStringSubmatch(command)
+	if match == nil {
+		return ""
+	}
+	if match[1] != "" {
+		return match[1]
+	}
+	return match[2]
+}
+
 // FindExe locates PotPlayerMini64.exe.
 func FindExe() (string, error) {
-	var candidates []string
-	if k, err := registry.OpenKey(registry.CURRENT_USER, `Software\DAUM\PotPlayer64`, registry.QUERY_VALUE); err == nil {
-		if dir, _, err := k.GetStringValue("ProgramFolder"); err == nil && dir != "" {
-			candidates = append(candidates, filepath.Join(dir, exeName))
-		}
-		k.Close()
+	return findExe(registryValue, associatedExecutable)
+}
+
+func isPlayerExe(path string) bool {
+	if !filepath.IsAbs(path) || !strings.EqualFold(filepath.Base(path), exeName) {
+		return false
 	}
-	// The potplayer:// protocol handler names the executable.
-	if k, err := registry.OpenKey(registry.CLASSES_ROOT, `potplayer\shell\open\command`, registry.QUERY_VALUE); err == nil {
-		if cmd, _, err := k.GetStringValue(""); err == nil {
-			if m := regexp.MustCompile(`(?i)"?([^"]*?\.exe)`).FindStringSubmatch(cmd); m != nil {
-				candidates = append(candidates, m[1])
-			}
-		}
-		k.Close()
+	st, err := os.Stat(path)
+	return err == nil && st.Mode().IsRegular()
+}
+
+func findExe(value func(registry.Key, string, string) string, associated func(string) string) (string, error) {
+	var candidates []string
+	if dir := value(registry.CURRENT_USER, `Software\DAUM\PotPlayer64`, "ProgramFolder"); dir != "" {
+		candidates = append(candidates, filepath.Join(dir, exeName))
+	}
+	// Open With and the URL protocol can be registered independently.
+	for _, key := range []string{`potplayer\shell\open\command`, `Applications\PotPlayerMini64.exe\shell\open\command`} {
+		candidates = append(candidates, executableFromCommand(value(registry.CLASSES_ROOT, key, "")))
+	}
+	for _, root := range []registry.Key{registry.CURRENT_USER, registry.LOCAL_MACHINE} {
+		path := value(root, `Software\Microsoft\Windows\CurrentVersion\App Paths\PotPlayerMini64.exe`, "")
+		candidates = append(candidates, strings.Trim(path, `"`))
 	}
 	for _, env := range []string{"ProgramFiles", "ProgramFiles(x86)"} {
 		if dir := os.Getenv(env); dir != "" {
@@ -45,8 +103,13 @@ func FindExe() (string, error) {
 		}
 	}
 	for _, c := range candidates {
-		if st, err := os.Stat(c); err == nil && !st.IsDir() {
+		if isPlayerExe(c) {
 			return c, nil
+		}
+	}
+	for _, extension := range []string{".mp4", ".mkv"} {
+		if path := associated(extension); isPlayerExe(path) {
+			return path, nil
 		}
 	}
 	return "", errors.New("PotPlayer not found")
