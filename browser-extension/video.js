@@ -101,6 +101,7 @@ function addPotPlayerButton() {
   toolbar = document.createElement("div");
   toolbar.className = "bilibridge-toolbar";
   if (live) toolbar.classList.add("bilibridge-toolbar-live");
+  if (location.pathname.startsWith("/bangumi/play/")) toolbar.classList.add("bilibridge-toolbar-bangumi");
   toolbarPlayer = player;
   const button = document.createElement("button");
   const status = document.createElement("output");

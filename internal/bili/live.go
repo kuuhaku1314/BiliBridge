@@ -169,16 +169,16 @@ func (c *Client) liveSources(ctx context.Context, room int64, quality int) ([]li
 	if len(sources) == 0 {
 		return nil, errors.New("直播间没有返回可用的 FLV 或 HLS 播放源")
 	}
-	// Keep FLV as the first choice, then prefer the requested quality.
+	// Match the requested quality across formats. Prefer FLV at equal priority.
 	slices.SortStableFunc(sources, func(a, b liveSource) int {
 		switch {
-		case !a.hls && b.hls:
-			return -1
-		case a.hls && !b.hls:
-			return 1
 		case a.quality == quality && b.quality != quality:
 			return -1
 		case a.quality != quality && b.quality == quality:
+			return 1
+		case !a.hls && b.hls:
+			return -1
+		case a.hls && !b.hls:
 			return 1
 		default:
 			return 0
@@ -246,26 +246,40 @@ func (c *Client) ResolveLive(ctx context.Context, room int64, quality int) (Live
 	if err != nil {
 		return LivePlayback{}, err
 	}
-	// FLV sources precede HLS. A pure FLV room needs no extra CDN probe.
-	if !sources[len(sources)-1].hls {
+	// A pure FLV room needs no extra CDN probe.
+	if !slices.ContainsFunc(sources, func(s liveSource) bool { return s.hls }) {
 		return LivePlayback{}, nil
 	}
-	// Reserve time for HLS even when several advertised FLV mirrors stall.
-	flvBudget := 4 * time.Second
-	if deadline, ok := ctx.Deadline(); ok {
-		flvBudget = min(flvBudget, time.Until(deadline)/2)
+	for len(sources) > 0 && ctx.Err() == nil {
+		// Reserve time for the next format even when all mirrors in this group stall.
+		end := slices.IndexFunc(sources, func(s liveSource) bool { return s.hls != sources[0].hls })
+		if end < 0 {
+			if playback, ok := probeLiveSources(ctx, room, sources); ok {
+				return playback, nil
+			}
+			break
+		}
+		budget := 4 * time.Second
+		if deadline, ok := ctx.Deadline(); ok {
+			budget = min(budget, time.Until(deadline)/2)
+		}
+		group, cancel := context.WithTimeout(ctx, budget)
+		playback, ok := probeLiveSources(group, room, sources[:end])
+		cancel()
+		if ok {
+			return playback, nil
+		}
+		sources = sources[end:]
 	}
-	flvCtx, stopFLV := context.WithTimeout(ctx, flvBudget)
-	defer stopFLV()
+	return LivePlayback{}, errors.New("直播线路暂时无法连接")
+}
+
+func probeLiveSources(ctx context.Context, room int64, sources []liveSource) (LivePlayback, bool) {
 	for _, source := range sources {
-		parent := ctx
-		if !source.hls {
-			parent = flvCtx
+		if ctx.Err() != nil {
+			break
 		}
-		if parent.Err() != nil {
-			continue
-		}
-		probeCtx, cancel := context.WithTimeout(parent, 3*time.Second)
+		probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		resp, err := openLiveSource(probeCtx, room, source)
 		cancel()
 		if err != nil {
@@ -273,11 +287,11 @@ func (c *Client) ResolveLive(ctx context.Context, room int64, quality int) (Live
 		}
 		resp.Body.Close()
 		if source.hls {
-			return LivePlayback{HLSURL: resp.Request.URL.String(), Quality: source.quality, QualityLabel: source.label}, nil
+			return LivePlayback{HLSURL: resp.Request.URL.String(), Quality: source.quality, QualityLabel: source.label}, true
 		}
-		return LivePlayback{Quality: source.quality, QualityLabel: source.label}, nil
+		return LivePlayback{Quality: source.quality, QualityLabel: source.label}, true
 	}
-	return LivePlayback{}, errors.New("直播线路暂时无法连接")
+	return LivePlayback{}, false
 }
 
 func (c *Client) OpenLive(ctx context.Context, room int64, quality int) (*LiveStream, error) {
@@ -287,7 +301,7 @@ func (c *Client) OpenLive(ctx context.Context, room int64, quality int) (*LiveSt
 	}
 	for _, source := range sources {
 		if source.hls {
-			break
+			continue
 		}
 		resp, err := openLiveSource(ctx, room, source)
 		if err == nil {

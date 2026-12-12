@@ -17,6 +17,8 @@ import (
 //go:embed bilibridge.ico
 var trayIconBytes []byte
 
+const desktopTitle = "BiliBridge v0.1.7"
+
 var (
 	trayUser   = windows.NewLazySystemDLL("user32.dll")
 	trayShell  = windows.NewLazySystemDLL("shell32.dll")
@@ -66,6 +68,11 @@ func showDesktopError(window uintptr, description string) {
 	trayUser.NewProc("MessageBoxW").Call(window, uintptr(unsafe.Pointer(winText(description))), uintptr(unsafe.Pointer(winText("BiliBridge"))), 0x10)
 }
 
+func showAlreadyRunning() {
+	const message = "BiliBridge 已在运行，请在任务栏托盘中查看。\n\n如果正在更新，请先右键托盘图标选择「退出」，再打开新版。"
+	trayUser.NewProc("MessageBoxW").Call(0, uintptr(unsafe.Pointer(winText(message))), uintptr(unsafe.Pointer(winText("BiliBridge"))), 0x40)
+}
+
 func openBiliLogin(window uintptr) {
 	const loginURL = "https://www.bilibili.com/?bilibridge_login=1"
 	result, _, _ := trayShell.NewProc("ShellExecuteW").Call(window,
@@ -111,23 +118,32 @@ func runTray(d *desktop) error {
 		wmDestroy = 0x0002
 		wmClose   = 0x0010
 	)
-	dirty := true
+	var pendingAlbums string
 	applyAlbums := func(window uintptr) {
-		if dirty && potplayer.FindWindow() == 0 {
-			dirty = false
-			cfg := d.settings()
-			if err := updateAlbums(cfg); err != nil {
+		if pendingAlbums != "" && potplayer.FindWindow() == 0 {
+			exe := pendingAlbums
+			pendingAlbums = ""
+			if err := updateAlbums(d.settings(), exe); err != nil {
 				showDesktopError(window, err.Error())
 			}
 		}
 	}
-	applyParser := func(window uintptr) {
+	configurePlayer := func(window uintptr) {
+		pendingAlbums = ""
 		cfg := d.settings()
+		exe, err := cfg.playerExe()
+		if err != nil {
+			showDesktopError(window, err.Error())
+			return
+		}
 		if cfg.Home || cfg.Favorite || cfg.Live {
-			if err := installAlbumParser(); err != nil {
+			if err := installAlbumParser(exe); err != nil {
 				showDesktopError(window, err.Error())
+				return
 			}
 		}
+		pendingAlbums = exe
+		applyAlbums(window)
 	}
 	instance, _, _ := trayKernel.NewProc("GetModuleHandleW").Call(0)
 	taskbarCreated, _, _ := trayUser.NewProc("RegisterWindowMessageW").Call(uintptr(unsafe.Pointer(winText("TaskbarCreated"))))
@@ -160,6 +176,18 @@ func runTray(d *desktop) error {
 						showDesktopError(w, "无法设置开机自启。"+err.Error())
 					}
 					return 0
+				case playerAuto:
+					cfg.PlayerPath = ""
+				case playerChoose:
+					path, err := choosePlayer(w)
+					if err != nil {
+						showDesktopError(w, err.Error())
+						return 0
+					}
+					if path == "" {
+						return 0
+					}
+					cfg.PlayerPath = path
 				case opacityCommand + 20, opacityCommand + 40, opacityCommand + 60, opacityCommand + 80, opacityCommand + 100:
 					cfg.DanmakuOpacity = int(command) - opacityCommand
 				default:
@@ -167,10 +195,8 @@ func runTray(d *desktop) error {
 				}
 				if err := d.setSettings(cfg); err != nil {
 					showDesktopError(w, err.Error())
-				} else if command >= 2 && command <= 4 {
-					dirty = true
-					applyParser(w)
-					applyAlbums(w)
+				} else if command >= 2 && command <= 4 || command == playerAuto || command == playerChoose {
+					configurePlayer(w)
 				}
 			}
 			return 0
@@ -208,13 +234,15 @@ func runTray(d *desktop) error {
 		defer trayUser.NewProc("DestroyIcon").Call(image)
 	}
 	icon = notifyIcon{size: uint32(unsafe.Sizeof(icon)), window: window, id: 1, flags: 7, message: wmIcon, icon: image}
-	copy(icon.tip[:], windows.StringToUTF16("BiliBridge"))
+	copy(icon.tip[:], windows.StringToUTF16(desktopTitle))
 	if ok, _, _ := notify.Call(0, uintptr(unsafe.Pointer(&icon))); ok == 0 {
 		trayUser.NewProc("DestroyWindow").Call(window)
 		return errors.New("无法创建 BiliBridge 托盘图标")
 	}
-	applyParser(window)
-	applyAlbums(window)
+	if err := repairDesktopStartup(); err != nil {
+		showDesktopError(window, "无法更新开机自启路径。"+err.Error())
+	}
+	configurePlayer(window)
 	trayUser.NewProc("SetTimer").Call(window, 1, 1500, 0)
 	var msg trayMessage
 	for {
@@ -230,7 +258,11 @@ func runTray(d *desktop) error {
 	}
 }
 
-const opacityCommand = 100
+const (
+	playerAuto     = 8
+	playerChoose   = 9
+	opacityCommand = 100
+)
 
 func trayMenu(window uintptr, cfg desktopConfig, signedIn, startupEnabled bool) uintptr {
 	menu, _, _ := trayUser.NewProc("CreatePopupMenu").Call()
@@ -239,6 +271,7 @@ func trayMenu(window uintptr, cfg desktopConfig, signedIn, startupEnabled bool) 
 	}
 	defer trayUser.NewProc("DestroyMenu").Call(menu)
 	appendMenu := trayUser.NewProc("AppendMenuW")
+	appendMenu.Call(menu, 0x0001, 0, uintptr(unsafe.Pointer(winText(desktopTitle))))
 	login := "登录 B 站…"
 	if signedIn {
 		login = "B 站已同步（重新连接）"
@@ -271,6 +304,18 @@ func trayMenu(window uintptr, cfg desktopConfig, signedIn, startupEnabled bool) 
 		}
 	}
 	appendMenu.Call(menu, 0x0800, 0, 0)
+	playerMenu, _, _ := trayUser.NewProc("CreatePopupMenu").Call()
+	if playerMenu != 0 {
+		var auto, manual uintptr = 8, 0
+		if cfg.PlayerPath != "" {
+			auto, manual = 0, 8
+		}
+		appendMenu.Call(playerMenu, auto, playerAuto, uintptr(unsafe.Pointer(winText("自动查找"))))
+		appendMenu.Call(playerMenu, manual, playerChoose, uintptr(unsafe.Pointer(winText("选择 PotPlayerMini64.exe…"))))
+		if ok, _, _ := appendMenu.Call(menu, 0x10, playerMenu, uintptr(unsafe.Pointer(winText("PotPlayer 路径")))); ok == 0 {
+			trayUser.NewProc("DestroyMenu").Call(playerMenu)
+		}
+	}
 	var startupFlags uintptr
 	if startupEnabled {
 		startupFlags = 8

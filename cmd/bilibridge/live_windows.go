@@ -21,6 +21,7 @@ var liveStreamName = regexp.MustCompile(`^([1-9][0-9]{0,18})(?:-(?:q([1-9][0-9]{
 
 type liveOpening struct {
 	name     string
+	client   *bili.Client
 	room     bili.LiveRoom
 	playback bili.LivePlayback
 	started  chan struct{}
@@ -54,16 +55,13 @@ func liveRoomRef(stem string) (int64, int, bool) {
 	return id, quality, err == nil
 }
 
-func (d *desktop) playLive(requestCtx context.Context, cookie string, roomID int64, quality int) bridgeReply {
-	d.webMu.Lock()
-	defer d.webMu.Unlock()
+func (d *desktop) playLive(requestCtx context.Context, client *bili.Client, roomID int64, quality int) bridgeReply {
 	cfg := d.settings()
 	if !cfg.Live {
 		return bridgeReply{Error: "请先在 BiliBridge 托盘中启用「关注的直播」"}
 	}
 	ctx, cancel := context.WithTimeout(requestCtx, 24*time.Second)
 	defer cancel()
-	client := d.account(cookie)
 	room, err := client.LiveRoomInfo(ctx, roomID)
 	if err != nil {
 		return bridgeReply{Error: "无法获取直播间信息"}
@@ -71,9 +69,9 @@ func (d *desktop) playLive(requestCtx context.Context, cookie string, roomID int
 	if room.Status != 1 {
 		return bridgeReply{Error: "直播间当前未开播"}
 	}
-	exe, err := potplayer.FindExe()
+	exe, err := cfg.playerExe()
 	if err != nil {
-		return bridgeReply{Error: "找不到 PotPlayer 64 位"}
+		return bridgeReply{Error: err.Error()}
 	}
 	playback, err := client.ResolveLive(ctx, room.ID, quality)
 	if err != nil {
@@ -83,8 +81,12 @@ func (d *desktop) playLive(requestCtx context.Context, cookie string, roomID int
 	if quality > 0 && quality <= 30000 {
 		name += "-q" + strconv.Itoa(quality)
 	}
-	opening := &liveOpening{name: name + "-" + rand.Text(), room: room, playback: playback, started: make(chan struct{})}
+	opening := &liveOpening{name: name + "-" + rand.Text(), client: client, room: room, playback: playback, started: make(chan struct{})}
 	d.mu.Lock()
+	if ctx.Err() != nil {
+		d.mu.Unlock()
+		return bridgeReply{Error: "直播请求已取消"}
+	}
 	d.liveOpen = opening
 	d.mu.Unlock()
 	defer func() {
@@ -101,6 +103,9 @@ func (d *desktop) playLive(requestCtx context.Context, cookie string, roomID int
 	}()
 	if err != nil {
 		return bridgeReply{Error: err.Error()}
+	}
+	if ctx.Err() != nil {
+		return bridgeReply{Error: "直播请求已取消"}
 	}
 	if err := potplayer.OpenMedia(exe, cfg.baseURL()+"/item/"+opening.name+".bblive"); err != nil {
 		return bridgeReply{Error: err.Error()}
@@ -122,6 +127,11 @@ func (d *desktop) playLive(requestCtx context.Context, cookie string, roomID int
 				d.webCancel()
 				d.webCancel = nil
 			}
+			d.mu.Lock()
+			if d.liveOpen == opening {
+				d.liveCurrent = opening
+			}
+			d.mu.Unlock()
 			opened = true
 			return opening.source
 		}
@@ -137,7 +147,15 @@ func (d *desktop) livePlayback(stem string) (*bili.Client, *liveOpening) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	if opening := d.liveOpen; opening != nil && opening.name == stem {
-		return d.client, opening
+		return opening.client, opening
+	}
+	// PotPlayer may reopen the FLV URL long after the initial browser request.
+	if current := d.liveCurrent; current != nil && current.name == stem {
+		return current.client, nil
+	}
+	if strings.Contains(stem, "-") {
+		// Only bare room IDs belong to the signed-in tray album.
+		return bili.NewClient(""), nil
 	}
 	return d.client, nil
 }

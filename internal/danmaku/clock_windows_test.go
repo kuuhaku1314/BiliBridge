@@ -144,6 +144,57 @@ func TestPlaybackClockQuantizedSamplesAndBursts(t *testing.T) {
 	}
 }
 
+func TestPlaybackClockTracksSparseSpeedChanges(t *testing.T) {
+	start := time.Unix(0, 0)
+	for _, report := range []struct {
+		interval  time.Duration
+		duplicate bool
+	}{{700 * time.Millisecond, false}, {900 * time.Millisecond, false}, {900 * time.Millisecond, true}} {
+		interval := report.interval
+		var clock playbackClock
+		var media, wall time.Duration
+		clock.observe(sample{0, start, potplayer.Playing})
+		for _, speed := range []float64{2, 4, 1} {
+			for range 30 {
+				if report.duplicate {
+					clock.observe(sample{media, start.Add(wall + interval/2), potplayer.Playing})
+				}
+				wall += interval
+				media += time.Duration(speed * float64(interval))
+				if clock.observe(sample{media, start.Add(wall), potplayer.Playing}) {
+					t.Fatalf("steady %gx playback at %v poll interval cleared visible comments", speed, interval)
+				}
+			}
+			if delta := clock.position(start.Add(wall)) - media; delta.Abs() > 500*time.Millisecond {
+				t.Fatalf("%gx playback with %v samples drifted by %v", speed, interval, delta)
+			}
+		}
+		if !clock.observe(sample{media + time.Minute, start.Add(wall + interval), potplayer.Playing}) {
+			t.Fatal("a jump to the next minute was missed")
+		}
+	}
+}
+
+func TestFocusLossPreservesPausedFrame(t *testing.T) {
+	// Keep one extra reference so this test does not require a GDI window.
+	g := &glyph{refs: 2}
+	items := []sprite{{glyph: g, start: time.Second, expiry: 15 * time.Second}}
+	last := 12 * time.Second
+	var surface canvas
+	remaining, cursor := surface.hidden(items, last, last, true, potplayer.Paused)
+	if len(remaining) != 1 || remaining[0] != items[0] || cursor != last || g.refs != 2 {
+		t.Fatal("switching away from a paused player changed its frozen frame")
+	}
+	remaining, cursor = surface.hidden(remaining, cursor, last+time.Second, true, potplayer.Playing)
+	if len(remaining) != 1 || cursor != last+750*time.Millisecond {
+		t.Fatal("background playback should skip old arrivals and preserve active comments")
+	}
+	remaining, _ = surface.hidden(remaining, cursor, last+time.Second, false, potplayer.Paused)
+	if len(remaining) != 0 || g.refs != 1 {
+		t.Fatal("disabling comments did not release the visible frame")
+	}
+}
+
 func TestPlaybackClockSeeksAfterLongPause(t *testing.T) {
 	start := time.Unix(0, 0)
 	for _, status := range []potplayer.Status{potplayer.Paused, potplayer.Playing} {

@@ -27,18 +27,20 @@ type hlsStream struct {
 	ffmpeg   string
 	playlist []byte
 	workers  chan struct{}
+	cacheMu  sync.Mutex
 	cache    [hlsCacheSlots]hlsCacheSlot
+	pending  map[int]chan struct{}
 
 	ctx            context.Context
 	prefetch       time.Duration
 	warmMu         sync.Mutex
+	warmCtx        context.Context
 	warmCancel     context.CancelFunc
 	warmAnchor     int
 	warmNextUpdate int
 }
 
 type hlsCacheSlot struct {
-	busy  chan struct{}
 	index int
 	data  []byte
 }
@@ -59,10 +61,7 @@ func newHLS(ctx context.Context, f *File, ffmpeg string, prefetch time.Duration)
 	playlist := fmt.Sprintf("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:%d\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n%s#EXT-X-ENDLIST\n", target, entries.String())
 	h := &hlsStream{
 		file: f, ffmpeg: ffmpeg, playlist: []byte(playlist), workers: make(chan struct{}, 4),
-		ctx: ctx, prefetch: prefetch,
-	}
-	for i := range h.cache {
-		h.cache[i].busy = make(chan struct{}, 1)
+		ctx: ctx, prefetch: prefetch, pending: make(map[int]chan struct{}),
 	}
 	return h, nil
 }
@@ -80,7 +79,14 @@ func (h *hlsStream) serve(w http.ResponseWriter, r *http.Request, name string) {
 		http.NotFound(w, r)
 		return
 	}
+	var startPrefetch func(bool)
+	if r.Method == http.MethodGet {
+		startPrefetch = h.planPrefetch(index)
+	}
 	data, err := h.segment(r.Context(), index)
+	if startPrefetch != nil {
+		startPrefetch(err == nil && r.Context().Err() == nil)
+	}
 	if err != nil {
 		if r.Context().Err() == nil {
 			log.Printf("hls: segment %d: %v", index, err)
@@ -90,9 +96,6 @@ func (h *hlsStream) serve(w http.ResponseWriter, r *http.Request, name string) {
 	}
 	w.Header().Set("Content-Type", "video/mp2t")
 	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
-	if r.Method == http.MethodGet && r.Context().Err() == nil {
-		h.warm(index)
-	}
 }
 
 // prefetchEnd chooses a bounded window after the requested segment.
@@ -113,9 +116,11 @@ func (h *hlsStream) prefetchEnd(index int) int {
 	return end
 }
 
-func (h *hlsStream) warm(index int) {
+// A seek cancels the old window on arrival. Only start warming the new
+// window after the requested segment is ready, giving playback priority.
+func (h *hlsStream) planPrefetch(index int) func(bool) {
 	if h.prefetch <= 0 || h.ctx.Err() != nil {
-		return
+		return nil
 	}
 	h.warmMu.Lock()
 	defer h.warmMu.Unlock()
@@ -123,39 +128,71 @@ func (h *hlsStream) warm(index int) {
 		// Allow duplicate and slightly out-of-order probes. A larger jump,
 		// or a request halfway through the window, moves the prefetch target.
 		if index >= h.warmAnchor-3 && index < h.warmNextUpdate {
-			return
+			return nil
 		}
 		h.warmCancel()
 	}
 	end := h.prefetchEnd(index)
 	ctx, cancel := context.WithCancel(h.ctx)
+	h.warmCtx = ctx
 	h.warmCancel = cancel
 	h.warmAnchor = index
 	h.warmNextUpdate = index + max(1, (end-index)/2)
-	go func() {
-		defer cancel()
-		for next := index + 1; next < end && ctx.Err() == nil; next++ {
-			// Leave the other workers free to serve player requests.
-			if _, err := h.segment(ctx, next); err != nil {
-				return
+	return func(start bool) {
+		if !start {
+			cancel()
+			h.warmMu.Lock()
+			if h.warmCtx == ctx {
+				h.warmCancel = nil
 			}
+			h.warmMu.Unlock()
+			return
 		}
-	}()
+		go func() {
+			defer cancel()
+			for next := index + 1; next < end && ctx.Err() == nil; next++ {
+				// Leave the other workers free to serve player requests.
+				if _, err := h.segment(ctx, next); err != nil {
+					return
+				}
+			}
+		}()
+	}
 }
 
 func (h *hlsStream) segment(ctx context.Context, index int) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	// PotPlayer can probe and then play the same segment concurrently.
+	// Coalesce probes for the exact segment. Unrelated seeks can hash to
+	// the same cache slot and must not wait for each other's network I/O.
 	slot := &h.cache[index%hlsCacheSlots]
-	select {
-	case slot.busy <- struct{}{}:
-		defer func() { <-slot.busy }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	if slot.index == index && slot.data != nil {
-		return slot.data, nil
+	for {
+		h.cacheMu.Lock()
+		if slot.index == index && slot.data != nil {
+			data := slot.data
+			h.cacheMu.Unlock()
+			return data, nil
+		}
+		ready, loading := h.pending[index]
+		if !loading {
+			ready = make(chan struct{})
+			h.pending[index] = ready
+		}
+		h.cacheMu.Unlock()
+		if !loading {
+			defer func() {
+				h.cacheMu.Lock()
+				delete(h.pending, index)
+				close(ready)
+				h.cacheMu.Unlock()
+			}()
+			break
+		}
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	select {
 	case h.workers <- struct{}{}:
@@ -189,7 +226,9 @@ func (h *hlsStream) segment(ctx context.Context, index int) ([]byte, error) {
 		return nil, fmt.Errorf("ffmpeg returned an empty segment")
 	}
 	if len(data) <= hlsCacheSlotSize {
+		h.cacheMu.Lock()
 		slot.index, slot.data = index, data
+		h.cacheMu.Unlock()
 	}
 	log.Printf("hls: segment %d read %d bytes, remuxed to %d bytes", index, seg.Size, len(data))
 	return data, nil

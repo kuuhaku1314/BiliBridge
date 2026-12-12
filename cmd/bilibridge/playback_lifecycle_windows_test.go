@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"bilibridge/internal/bili"
 )
@@ -52,7 +53,12 @@ func TestAlbumCacheHitReattachesOverlay(t *testing.T) {
 		ctx:           ctx, cancel: cancel, stopOverlay: stopOverlay,
 	}
 	d := &desktop{ctx: ctx, client: bili.NewClient(""), media: map[string]albumMedia{bvid: item}}
-	got, err := d.albumItem(bvid, false)
+	// All network slots are busy, but the player already has this video.
+	d.albumSlots = make(chan struct{}, 1)
+	d.albumSlots <- struct{}{}
+	request, end := context.WithTimeout(t.Context(), time.Second)
+	defer end()
+	got, err := d.albumItem(request, bvid, false)
 	if err != nil || got.URL != item.URL || ctx.Err() != nil {
 		t.Fatalf("reopening the album entry lost the cached stream: %+v, %v", got, err)
 	}

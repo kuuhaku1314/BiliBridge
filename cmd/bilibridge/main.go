@@ -27,8 +27,9 @@ func main() {
 		}
 		return
 	}
-	if len(os.Args) == 2 && os.Args[1] == "-desktop" || len(os.Args) == 1 && strings.EqualFold(filepath.Base(os.Args[0]), "BiliBridgeDesktop.exe") {
-		if err := runDesktop(); err != nil {
+	interactive := len(os.Args) == 1 && strings.EqualFold(filepath.Base(os.Args[0]), "BiliBridgeDesktop.exe")
+	if interactive || len(os.Args) == 2 && os.Args[1] == "-desktop" {
+		if err := runDesktop(interactive); err != nil {
 			showDesktopError(0, err.Error())
 		}
 		return

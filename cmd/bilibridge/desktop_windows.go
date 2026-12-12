@@ -35,19 +35,36 @@ type desktop struct {
 	ctx    context.Context
 	stream *stream.Server
 
-	mu           sync.RWMutex
-	cfg          desktopConfig
-	client       *bili.Client
-	liveOpen     *liveOpening
-	webPlaylists map[string]*webPlaylist
-	hlsKey       string
-	hlsOnce      sync.Once
+	mu            sync.RWMutex
+	cfg           desktopConfig
+	client        *bili.Client
+	loginRevision uint64
+	liveOpen      *liveOpening
+	liveCurrent   *liveOpening
+	webSessions   map[*webSession]struct{}
+	webPlaylists  map[string]*webPlaylist
+	hlsKey        string
+	hlsOnce       sync.Once
 
 	webMu     sync.Mutex
 	webCancel context.CancelFunc
 
-	albumMu sync.Mutex
-	media   map[string]albumMedia
+	media      map[string]albumMedia
+	albumLoads map[string]*albumLoad
+	albumSlots chan struct{}
+	albumCtx   context.Context
+	stopAlbums context.CancelFunc
+}
+
+type webSession struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	client *bili.Client
+}
+
+type albumLoad struct {
+	done chan struct{}
+	err  error
 }
 
 type albumMedia struct {
@@ -58,12 +75,15 @@ type albumMedia struct {
 	used        time.Time
 }
 
-func runDesktop() error {
+func runDesktop(interactive bool) error {
 	instance, err := windows.CreateMutex(nil, false, winText(`Local\BiliBridgeDesktop`))
 	if instance != 0 {
 		defer windows.CloseHandle(instance)
 	}
 	if errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		if interactive {
+			showAlreadyRunning()
+		}
 		return nil
 	}
 	if err != nil {
@@ -115,41 +135,100 @@ func (d *desktop) setSettings(cfg desktopConfig) error {
 	return nil
 }
 
-func (d *desktop) account(cookie string) *bili.Client {
-	d.mu.RLock()
-	client := d.client
-	d.mu.RUnlock()
-	if keepAccount(client.Cookie, cookie) {
-		return client
-	}
-
-	// Update the client and invalidate the album cache together, in the
-	// same lock order as an album item resolving its playback URL.
-	d.albumMu.Lock()
-	defer d.albumMu.Unlock()
+// Register before waiting for the player lock so a logout also cancels queued opens.
+func (d *desktop) beginWebSession(cookie string) *webSession {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if keepAccount(d.client.Cookie, cookie) {
-		return d.client
+	client := d.client
+	if client.Cookie != cookie {
+		client = bili.NewClient(cookie)
 	}
-	d.client = bili.NewClient(cookie)
+	// Native messaging may start a fresh desktop on demand.
+	if !hasBiliSession(d.client.Cookie) && hasBiliSession(cookie) {
+		d.replaceAlbumClient(client)
+	}
+	ctx, cancel := context.WithCancel(d.ctx)
+	session := &webSession{ctx: ctx, cancel: cancel, client: client}
+	if d.webSessions == nil {
+		d.webSessions = make(map[*webSession]struct{})
+	}
+	d.webSessions[session] = struct{}{}
+	context.AfterFunc(ctx, func() {
+		d.mu.Lock()
+		delete(d.webSessions, session)
+		d.mu.Unlock()
+	})
+	return session
+}
+
+// Called with d.mu held. In-flight resolutions cannot publish into the new account.
+func (d *desktop) replaceAlbumClient(client *bili.Client) {
+	d.loginRevision++
+	d.client = client
+	if d.stopAlbums != nil {
+		d.stopAlbums()
+		d.albumCtx, d.stopAlbums = nil, nil
+	}
+	clear(d.albumLoads)
 	for key, item := range d.media {
 		item.cancel()
 		d.stream.Forget(item.URL)
 		delete(d.media, key)
 	}
-	return d.client
 }
 
-func keepAccount(current, incoming string) bool {
-	return current == incoming || (hasBiliSession(current) && !hasBiliSession(incoming))
+// Called with d.mu held. Both catalog and media requests belong to this account.
+func (d *desktop) albumContext() context.Context {
+	if d.albumCtx == nil {
+		d.albumCtx, d.stopAlbums = context.WithCancel(d.ctx)
+	}
+	return d.albumCtx
 }
 
-func hasBiliSession(cookie string) bool {
+func (d *desktop) syncAccount(cookie string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	// Merely visiting a page in a guest profile is not a logout.
+	if d.client.Cookie != cookie && (!hasBiliSession(d.client.Cookie) || hasBiliSession(cookie)) {
+		d.replaceAlbumClient(bili.NewClient(cookie))
+	}
+}
+
+func (d *desktop) logout(cookie string) {
+	session := biliSession(cookie)
+	if session == "" {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for playback := range d.webSessions {
+		if biliSession(playback.client.Cookie) == session {
+			playback.cancel()
+		}
+	}
+	if d.liveOpen != nil && biliSession(d.liveOpen.client.Cookie) == session {
+		d.liveOpen = nil
+	}
+	if d.liveCurrent != nil && biliSession(d.liveCurrent.client.Cookie) == session {
+		d.liveCurrent = nil
+	}
+	if biliSession(d.client.Cookie) == session {
+		d.replaceAlbumClient(bili.NewClient(""))
+	} else {
+		d.loginRevision++ // Invalidate any pending login verification.
+	}
+}
+
+func biliSession(cookie string) string {
 	request := http.Request{Header: http.Header{"Cookie": {cookie}}}
 	session, err := request.Cookie("SESSDATA")
-	return err == nil && session.Value != ""
+	if err != nil {
+		return ""
+	}
+	return session.Value
 }
+
+func hasBiliSession(cookie string) bool { return biliSession(cookie) != "" }
 
 func (d *desktop) hasSession() bool {
 	d.mu.RLock()
@@ -163,10 +242,21 @@ func (d *desktop) verifyLogin(ctx context.Context, cookie string) bridgeReply {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	if _, err := bili.NewClient(cookie).AccountID(ctx); err != nil {
+	d.mu.RLock()
+	revision := d.loginRevision
+	d.mu.RUnlock()
+	client := bili.NewClient(cookie)
+	if _, err := client.AccountID(ctx); err != nil {
 		return bridgeReply{Error: "暂未确认 B 站登录状态，请在网页确认已登录后重试"}
 	}
-	d.account(cookie)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.client.Cookie != cookie {
+		if revision != d.loginRevision {
+			return bridgeReply{Error: "登录状态已变化，请重新连接"}
+		}
+		d.replaceAlbumClient(client)
+	}
 	return bridgeReply{OK: true}
 }
 
@@ -224,7 +314,10 @@ func (d *desktop) serveBridge(w http.ResponseWriter, r *http.Request) {
 		!strings.ContainsAny(request.Cookie, "\r\n") {
 		switch request.Action {
 		case "sync":
-			d.account(request.Cookie)
+			d.syncAccount(request.Cookie)
+			reply = bridgeReply{OK: true}
+		case "logout":
+			d.logout(request.Cookie)
 			reply = bridgeReply{OK: true}
 		case "login":
 			reply = d.verifyLogin(r.Context(), request.Cookie)
@@ -255,23 +348,32 @@ func desktopPrefs(quality, codec int) bili.Prefs {
 
 func (d *desktop) play(requestCtx context.Context, request bridgeRequest) bridgeReply {
 	u, err := url.Parse(request.Ref)
-	if err == nil && u.Scheme == "https" && u.Host == "live.bilibili.com" && u.User == nil && liveRoomPage.MatchString(u.Path) {
-		if roomID, err := strconv.ParseInt(strings.Trim(u.Path, "/"), 10, 64); err == nil {
-			return d.playLive(requestCtx, request.Cookie, roomID, request.Quality)
-		}
+	if err != nil || u.Scheme != "https" || u.User != nil {
+		return bridgeReply{Error: "无效的 B 站链接"}
 	}
-	if err != nil || u.Scheme != "https" || u.Host != "www.bilibili.com" || u.User != nil || !supportedPage.MatchString(u.Path) {
+	var roomID int64
+	if u.Host == "live.bilibili.com" && liveRoomPage.MatchString(u.Path) {
+		roomID, err = strconv.ParseInt(strings.Trim(u.Path, "/"), 10, 64)
+		if err != nil {
+			return bridgeReply{Error: "无效的直播间编号"}
+		}
+	} else if u.Host != "www.bilibili.com" || !supportedPage.MatchString(u.Path) {
 		return bridgeReply{Error: "当前页面不是支持的 B 站视频或剧集"}
 	}
-	d.webMu.Lock()
-	defer d.webMu.Unlock()
-	if err := requestCtx.Err(); err != nil {
-		return bridgeReply{Error: err.Error()}
-	}
-	client := d.account(request.Cookie)
-	ctx, cancel := context.WithCancel(d.ctx)
+	session := d.beginWebSession(request.Cookie)
+	ctx, cancel, client := session.ctx, session.cancel, session.client
 	stop := context.AfterFunc(requestCtx, cancel)
 	defer stop()
+	d.webMu.Lock()
+	defer d.webMu.Unlock()
+	if ctx.Err() != nil || requestCtx.Err() != nil {
+		cancel()
+		return bridgeReply{Error: "播放请求已取消"}
+	}
+	if roomID != 0 {
+		defer cancel()
+		return d.playLive(ctx, client, roomID, request.Quality)
+	}
 	list, err := client.ResolvePlaylist(ctx, u.String())
 	if err != nil {
 		cancel()
@@ -280,7 +382,7 @@ func (d *desktop) play(requestCtx context.Context, request bridgeRequest) bridge
 	prefs := desktopPrefs(request.Quality, request.Codec)
 	partCtx, stopPart := context.WithCancel(ctx)
 	m, err := prepareMedia(partCtx, d.stream, client, list.Items[list.Start], "", time.Minute, prefs, true)
-	if err != nil || !stop() {
+	if err != nil || !stop() || ctx.Err() != nil {
 		stopPart()
 		cancel()
 		if err == nil {
@@ -306,9 +408,9 @@ func (d *desktop) play(requestCtx context.Context, request bridgeRequest) bridge
 			}
 		}
 	}()
-	exe, err := potplayer.FindExe()
+	exe, err := d.settings().playerExe()
 	if err != nil {
-		return bridgeReply{Error: "找不到 PotPlayer 64 位"}
+		return bridgeReply{Error: err.Error()}
 	}
 	at := time.Duration(max(0, min(request.At, max(0, m.Duration.Seconds()-1))) * float64(time.Second))
 	mediaURL, _ := url.Parse(m.URL)
@@ -337,6 +439,9 @@ func (d *desktop) play(requestCtx context.Context, request bridgeRequest) bridge
 	if err != nil {
 		return bridgeReply{Error: err.Error()}
 	}
+	if ctx.Err() != nil {
+		return bridgeReply{Error: "播放请求已取消"}
+	}
 	if playlistPath != "" {
 		err = potplayer.OpenMedia(exe, playlistPath)
 	} else {
@@ -359,6 +464,9 @@ func (d *desktop) play(requestCtx context.Context, request bridgeRequest) bridge
 		d.webCancel()
 	}
 	d.webCancel, adopted = cancel, true
+	d.mu.Lock()
+	d.liveCurrent = nil
+	d.mu.Unlock()
 	if playlist != nil {
 		go watchWebPlayback(ctx, window, playlist.matchesTitle, 15*time.Second, cancel)
 	} else {
@@ -438,11 +546,13 @@ func (d *desktop) releaseWebMedia(mediaURL string) {
 }
 
 func (d *desktop) serveCatalog(w http.ResponseWriter, r *http.Request, route, prefix string) {
-	d.mu.RLock()
-	client := d.client
-	d.mu.RUnlock()
+	d.mu.Lock()
+	client, account := d.client, d.albumContext()
+	d.mu.Unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
+	stop := context.AfterFunc(account, cancel)
+	defer stop()
 	var rows []catalogRow
 	var err error
 	if route == "live.bbalbum" {
@@ -463,6 +573,10 @@ func (d *desktop) serveCatalog(w http.ResponseWriter, r *http.Request, route, pr
 			items, err = client.Home(ctx)
 		}
 		rows = catalogRows(prefix, items)
+	}
+	if account.Err() != nil {
+		http.Error(w, "账号已变化，请刷新列表", http.StatusConflict)
+		return
 	}
 	if err != nil {
 		log.Printf("catalog: %v", err)
@@ -512,8 +626,11 @@ func (d *desktop) serveAlbumMedia(w http.ResponseWriter, r *http.Request, name s
 		return
 	}
 	separateAudio := r.URL.Query().Get("tracks") == "1"
-	m, err := d.albumItem(id, separateAudio)
+	m, err := d.albumItem(r.Context(), id, separateAudio)
 	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
 		log.Printf("album media: %v", err)
 		http.Error(w, "B站流暂不可用", http.StatusBadGateway)
 		return
@@ -526,40 +643,107 @@ func (d *desktop) serveAlbumMedia(w http.ResponseWriter, r *http.Request, name s
 	json.NewEncoder(w).Encode(map[string]string{"url": u, "title": m.Title})
 }
 
-func (d *desktop) albumItem(bvid string, separateAudio bool) (preparedMedia, error) {
-	d.albumMu.Lock()
-	defer d.albumMu.Unlock()
+func (d *desktop) albumItem(request context.Context, bvid string, separateAudio bool) (preparedMedia, error) {
 	key := bvid
 	if separateAudio {
 		key += ":tracks"
 	}
-	d.mu.RLock()
+	d.mu.Lock()
 	client := d.client
-	d.mu.RUnlock()
-	item, cached := d.media[key]
-	if !cached {
-		ctx, cancel := context.WithCancel(d.ctx)
-		m, err := prepare(ctx, d.stream, client, bvid, "", time.Minute, desktopPrefs(0, 0), separateAudio)
-		if err != nil {
-			cancel()
-			return preparedMedia{}, err
+	// Only callers resolving the same item wait for each other. If the
+	// original caller disconnects, a remaining caller can take over.
+	for {
+		if request.Err() != nil || client != d.client || d.ctx.Err() != nil {
+			d.mu.Unlock()
+			return preparedMedia{}, context.Canceled
 		}
-		if len(d.media) >= 8 {
-			var oldest string
-			for k, entry := range d.media {
-				if oldest == "" || entry.used.Before(d.media[oldest].used) {
-					oldest = k
-				}
+		if item, cached := d.media[key]; cached {
+			item.stopOverlay()
+			d.activateAlbum(key, item)
+			d.mu.Unlock()
+			return item.preparedMedia, nil
+		}
+		pending := d.albumLoads[key]
+		if pending == nil {
+			break
+		}
+		d.mu.Unlock()
+		select {
+		case <-request.Done():
+			return preparedMedia{}, request.Err()
+		case <-d.ctx.Done():
+			return preparedMedia{}, d.ctx.Err()
+		case <-pending.done:
+			if pending.err != nil && !errors.Is(pending.err, context.Canceled) {
+				return preparedMedia{}, pending.err
 			}
-			entry := d.media[oldest]
-			entry.cancel()
-			d.stream.Forget(entry.URL)
-			delete(d.media, oldest)
 		}
-		item = albumMedia{preparedMedia: m, ctx: ctx, cancel: cancel}
-	} else {
-		item.stopOverlay()
+		d.mu.Lock()
 	}
+	ctx, cancel := context.WithCancel(d.albumContext())
+	load := &albumLoad{done: make(chan struct{})}
+	if d.albumLoads == nil {
+		d.albumLoads = make(map[string]*albumLoad)
+	}
+	if d.albumSlots == nil {
+		d.albumSlots = make(chan struct{}, 4)
+	}
+	d.albumLoads[key] = load
+	d.mu.Unlock()
+
+	// The HTTP request owns preparation only. The stream must survive
+	// PotPlayer closing the JSON response and then requesting the tracks.
+	stop := context.AfterFunc(request, cancel)
+	var m preparedMedia
+	var err error
+	// A scan of the whole album must not start hundreds of simultaneous
+	// metadata and track downloads. Cache hits never enter this queue.
+	select {
+	case d.albumSlots <- struct{}{}:
+		m, err = prepare(ctx, d.stream, client, bvid, "", time.Minute, desktopPrefs(0, 0), separateAudio)
+		<-d.albumSlots
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	defer close(load.done)
+	if d.albumLoads[key] == load {
+		delete(d.albumLoads, key)
+	}
+	if !stop() || request.Err() != nil || ctx.Err() != nil || client != d.client {
+		err = context.Canceled
+	}
+	if err != nil {
+		cancel()
+		if m.URL != "" {
+			d.stream.Forget(m.URL)
+		}
+		load.err = err
+		return preparedMedia{}, err
+	}
+	d.activateAlbum(key, albumMedia{preparedMedia: m, ctx: ctx, cancel: cancel})
+	return m, nil
+}
+
+// activateAlbum updates the cache with d.mu held.
+func (d *desktop) activateAlbum(key string, item albumMedia) {
+	if d.media == nil {
+		d.media = make(map[string]albumMedia)
+	}
+	if _, cached := d.media[key]; !cached && len(d.media) >= 8 {
+		var oldest string
+		for k, entry := range d.media {
+			if oldest == "" || entry.used.Before(d.media[oldest].used) {
+				oldest = k
+			}
+		}
+		entry := d.media[oldest]
+		entry.cancel()
+		d.stream.Forget(entry.URL)
+		delete(d.media, oldest)
+	}
+	client := d.client
 	// The published stream can outlive its PotPlayer window. Each new open
 	// needs an overlay attached to that playback, including album cache hits.
 	overlayCtx, stopOverlay := context.WithCancel(item.ctx)
@@ -574,7 +758,6 @@ func (d *desktop) albumItem(bvid string, separateAudio bool) (preparedMedia, err
 			d.overlay(overlayCtx, client, item.preparedMedia, window, item.Title, danmakuBlock{}, danmaku.Layout{})
 		}
 	}()
-	return item.preparedMedia, nil
 }
 
 func (b danmakuBlock) excludes(item bili.Danmaku) bool {

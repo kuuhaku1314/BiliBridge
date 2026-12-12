@@ -6,8 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"sort"
+	"sync"
 
 	"bilibridge/internal/mp4"
 )
@@ -31,46 +31,51 @@ func NewFile(ctx context.Context, video, audio *Upstream, videoIndexEnd, audioIn
 			return nil, fmt.Errorf("mp4: invalid track index end %d (head limit %d bytes)", end, maxTrackHeadBytes)
 		}
 	}
-	type result struct {
-		t   *mp4.Track
-		err error
-	}
-	read := func(u *Upstream, indexEnd int64, out chan<- result) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	read := func(u *Upstream, indexEnd int64) (*mp4.Track, error) {
 		rc, err := u.Open(ctx, 0, indexEnd+1)
 		if err != nil {
-			out <- result{err: err}
-			return
+			return nil, err
 		}
 		defer rc.Close()
 		head := make([]byte, indexEnd+1)
 		if _, err := io.ReadFull(rc, head); err != nil {
-			out <- result{err: fmt.Errorf("%s: reading head: %w", u.name, err)}
-			return
+			return nil, fmt.Errorf("%s: reading head: %w", u.name, err)
 		}
 		t, err := mp4.ParseTrack(head)
 		if err != nil {
 			err = fmt.Errorf("%s: %w", u.name, err)
 		}
-		out <- result{t, err}
-	}
-	vc, ac := make(chan result, 1), make(chan result, 1)
-	go read(video, videoIndexEnd, vc)
-	go read(audio, audioIndexEnd, ac)
-	v, a := <-vc, <-ac
-	if err := errors.Join(v.err, a.err); err != nil {
-		return nil, err
+		return t, err
 	}
 	tracks := [2]*Upstream{video, audio}
-	if len(v.t.Sidx.Refs) == 0 || len(a.t.Sidx.Refs) == 0 {
+	var heads [2]*mp4.Track
+	var headErr [2]error
+	var reads sync.WaitGroup
+	for index, end := range [...]int64{videoIndexEnd, audioIndexEnd} {
+		reads.Go(func() {
+			heads[index], headErr[index] = read(tracks[index], end)
+			if headErr[index] != nil {
+				cancel() // release the other head download as soon as playback is impossible
+			}
+		})
+	}
+	reads.Wait()
+	if err := errors.Join(headErr[:]...); err != nil {
+		return nil, err
+	}
+	v, a := heads[0], heads[1]
+	if len(v.Sidx.Refs) == 0 || len(a.Sidx.Refs) == 0 {
 		return nil, errors.New("mp4: track has no fragments")
 	}
 	if separateAudio {
 		return &File{
-			Layout: v.t.Layout(mp4.TrackVideo), tracks: tracks,
-			audio: &File{Layout: a.t.Layout(mp4.TrackAudio), tracks: tracks},
+			Layout: v.Layout(mp4.TrackVideo), tracks: tracks,
+			audio: &File{Layout: a.Layout(mp4.TrackAudio), tracks: tracks},
 		}, nil
 	}
-	l, err := mp4.Merge(v.t, a.t)
+	l, err := mp4.Merge(v, a)
 	if err != nil {
 		return nil, err
 	}
@@ -170,11 +175,10 @@ func (c *copier) piece(p mp4.Piece, from, to int64, write func([]byte) error) er
 }
 
 // read streams n bytes of a track, starting at upstream offset off, into
-// sink, reconnecting when the upstream connection fails.
+// sink. The upstream reader resumes interrupted responses across mirrors.
 func (c *copier) read(track int, off, n int64, sink func([]byte) error) error {
 	conn := &c.conn[track]
 	u := c.f.tracks[track]
-	failures := 0
 	for n > 0 {
 		if conn.rc == nil || conn.pos != off {
 			if conn.rc != nil {
@@ -195,7 +199,6 @@ func (c *copier) read(track int, off, n int64, sink func([]byte) error) error {
 			conn.pos += int64(m)
 			off += int64(m)
 			n -= int64(m)
-			failures = 0
 		}
 		if err != nil {
 			conn.rc.Close()
@@ -203,13 +206,7 @@ func (c *copier) read(track int, off, n int64, sink func([]byte) error) error {
 			if n == 0 {
 				return nil
 			}
-			if c.ctx.Err() != nil {
-				return c.ctx.Err()
-			}
-			if failures++; failures > 3 {
-				return fmt.Errorf("%s: read at %d: %w", u.name, off, err)
-			}
-			log.Printf("%s: read at %d failed, reconnecting: %v", u.name, off, err)
+			return fmt.Errorf("%s: read at %d: %w", u.name, off, err)
 		}
 	}
 	return nil

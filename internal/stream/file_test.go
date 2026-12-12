@@ -2,9 +2,13 @@ package stream
 
 import (
 	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +21,97 @@ func TestNewFileRejectsInvalidIndexSizeBeforeFetching(t *testing.T) {
 		if _, err := NewFile(t.Context(), nil, nil, 100, end, true); err == nil {
 			t.Fatalf("accepted invalid audio index end %d", end)
 		}
+	}
+}
+
+func TestNewFileAndMediaResumeShortCDNResponses(t *testing.T) {
+	box := func(kind string, parts ...[]byte) []byte {
+		b := append(make([]byte, 4), kind...)
+		b = append(b, bytes.Join(parts, nil)...)
+		binary.BigEndian.PutUint32(b, uint32(len(b)))
+		return b
+	}
+	stsd := box("stsd", make([]byte, 12), []byte("avc1"))
+	trak := box("trak", box("tkhd", make([]byte, 24)), box("mdia", box("minf", box("stbl", stsd))))
+	sidx := &mp4.Sidx{Timescale: 1, Refs: []mp4.SidxRef{{Size: 8, Duration: 1}}}
+	head := bytes.Join([][]byte{box("ftyp"), box("moov", box("mvhd", make([]byte, 100)), trak), sidx.Marshal()}, nil)
+	source := append(bytes.Clone(head), []byte("abcdefgh")...)
+	size := len(head)
+
+	var primary, backup atomic.Int32
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primary.Add(1)
+		var start, end int
+		if n, _ := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); n != 2 || end >= len(source) || start+3 > end {
+			t.Errorf("unexpected primary range %q", r.Header.Get("Range"))
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(source)))
+		w.Header().Set("Content-Length", fmt.Sprint(end-start+1))
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(source[start : start+3])
+	}))
+	defer first.Close()
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		backup.Add(1)
+		want := fmt.Sprintf("bytes=3-%d", size-1)
+		if strings.HasSuffix(r.URL.Path, "/media") {
+			want = fmt.Sprintf("bytes=%d-%d", size+3, len(source)-1)
+		}
+		if got := r.Header.Get("Range"); got != want {
+			t.Errorf("backup range %q, want %q", got, want)
+		}
+		http.ServeContent(w, r, "source.mp4", time.Time{}, bytes.NewReader(source))
+	}))
+	defer second.Close()
+	upstream := func(name string) *Upstream {
+		return NewUpstream(name, []string{first.URL + "/" + name, second.URL + "/" + name}, nil, nil)
+	}
+	f, err := NewFile(t.Context(), upstream("video"), upstream("audio"), int64(size-1), int64(size-1), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(f.Layout.Header, head) || !bytes.Equal(f.audio.Layout.Header, head) {
+		t.Fatal("initial indexes differed after resuming")
+	}
+	f.tracks[0] = upstream("media")
+	var out bytes.Buffer
+	if err := f.WriteRange(t.Context(), &out, int64(size), int64(len(source))); err != nil || out.String() != "abcdefgh" {
+		t.Fatalf("media %q, error %v", out.String(), err)
+	}
+	if primary.Load() != 3 || backup.Load() != 3 {
+		t.Fatalf("requests: primary %d, backup %d", primary.Load(), backup.Load())
+	}
+}
+
+func TestNewFileCancelsOtherIndexOnFailure(t *testing.T) {
+	started, stopped := make(chan struct{}), make(chan struct{})
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/bad" {
+			select {
+			case <-started:
+				w.WriteHeader(http.StatusGone)
+			case <-r.Context().Done():
+			}
+			return
+		}
+		close(started)
+		<-r.Context().Done()
+		close(stopped)
+	}))
+	defer origin.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	slow := NewUpstream("video", []string{origin.URL + "/slow"}, nil, nil)
+	bad := NewUpstream("audio", []string{origin.URL + "/bad"}, nil, nil)
+	if _, err := NewFile(ctx, slow, bad, 16, 16, true); err == nil || ctx.Err() != nil {
+		t.Fatalf("expected immediate failure from bad index, got %v (context %v)", err, ctx.Err())
+	}
+	select {
+	case <-stopped:
+	case <-ctx.Done():
+		t.Fatal("other index download was left running")
 	}
 }
 

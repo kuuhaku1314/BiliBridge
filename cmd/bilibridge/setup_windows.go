@@ -22,11 +22,7 @@ var potplayerAlbumParser []byte
 //go:embed bilibili.ico
 var potplayerAlbumIcon []byte
 
-func installAlbumParser() error {
-	exe, err := potplayer.FindExe()
-	if err != nil {
-		return err
-	}
+func installAlbumParser(exe string) error {
 	path := filepath.Join(filepath.Dir(exe), "Extension", "Media", "PlayParse", "MediaPlayParse - BiliBridge.as")
 	data, err := os.ReadFile(path)
 	if err == nil && !strings.HasPrefix(string(data), "// BiliBridge local album adapter") {
@@ -57,14 +53,25 @@ const (
 	startupName  = "BiliBridgeDesktop"
 )
 
-func desktopStartupEnabled() bool {
+func currentStartupCommand() string {
 	key, err := registry.OpenKey(registry.CURRENT_USER, startupKey, registry.QUERY_VALUE)
 	if err != nil {
-		return false
+		return ""
 	}
 	defer key.Close()
-	command, _, err := key.GetStringValue(startupName)
-	return err == nil && command != ""
+	command, _, _ := key.GetStringValue(startupName)
+	return command
+}
+
+func desktopStartupEnabled() bool { return currentStartupCommand() != "" }
+
+// A portable upgrade can move the EXE. Never opt a user into startup on upgrade.
+func repairDesktopStartup() error {
+	current := currentStartupCommand()
+	if current == "" {
+		return nil
+	}
+	return writeDesktopStartup(current)
 }
 
 func setDesktopStartup(enabled bool) error {
@@ -83,13 +90,17 @@ func setDesktopStartup(enabled bool) error {
 		}
 		return err
 	}
+	return writeDesktopStartup("")
+}
+
+func writeDesktopStartup(previous string) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	command := windows.ComposeCommandLine([]string{exe, "-desktop"})
-	if len(windows.StringToUTF16(command))-1 > 260 {
-		return errors.New("EXE 路径过长，请将 BiliBridge 安装在路径较短的目录")
+	command, err := startupCommand(exe)
+	if err != nil || strings.EqualFold(command, previous) {
+		return err
 	}
 	key, _, err := registry.CreateKey(registry.CURRENT_USER, startupKey, registry.SET_VALUE)
 	if err != nil {
@@ -99,13 +110,33 @@ func setDesktopStartup(enabled bool) error {
 	return key.SetStringValue(startupName, command)
 }
 
+func startupCommand(exe string) (string, error) {
+	command := windows.ComposeCommandLine([]string{exe, "-desktop"})
+	if len(windows.StringToUTF16(command))-1 > 260 {
+		return "", errors.New("EXE 路径过长，请将 BiliBridge 安装在路径较短的目录")
+	}
+	return command, nil
+}
+
 type desktopConfig struct {
 	Key            string `json:"key"`
+	PlayerPath     string `json:"playerPath,omitempty"`
 	Danmaku        bool   `json:"danmaku"`
 	DanmakuOpacity int    `json:"danmakuOpacity"`
 	Home           bool   `json:"home"`
 	Favorite       bool   `json:"favorites"`
 	Live           bool   `json:"live"`
+}
+
+func (cfg desktopConfig) playerExe() (string, error) {
+	if cfg.PlayerPath != "" {
+		if potplayer.IsPlayerExe(cfg.PlayerPath) {
+			return cfg.PlayerPath, nil
+		}
+	} else if exe, err := potplayer.FindExe(); err == nil {
+		return exe, nil
+	}
+	return "", errors.New("找不到 PotPlayer 64 位，请在 BiliBridge 托盘菜单的「PotPlayer 路径」中选择 PotPlayerMini64.exe。")
 }
 
 func dataDir() string { return filepath.Join(os.Getenv("LOCALAPPDATA"), "BiliBridge") }
@@ -187,11 +218,7 @@ func registerNativeHost() error {
 
 func (cfg desktopConfig) baseURL() string { return "http://" + desktopAddr + "/" + cfg.Key }
 
-func updateAlbums(cfg desktopConfig) error {
-	exe, err := potplayer.FindExe()
-	if err != nil {
-		return err
-	}
+func updateAlbums(cfg desktopConfig, exe string) error {
 	base := filepath.Join(filepath.Dir(exe), "Playlist")
 	for _, candidate := range []string{
 		filepath.Join(os.Getenv("APPDATA"), "PotPlayerMini64", "Playlist"),

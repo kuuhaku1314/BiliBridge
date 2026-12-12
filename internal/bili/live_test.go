@@ -47,11 +47,15 @@ func TestMixedLiveRoomFallsBackAfterInvalidFLVMirrors(t *testing.T) {
 		name, hls string
 		validFLV  bool
 		stall     bool
+		request   int
+		stallHLS  bool
 	}{
 		{name: "FLV preferred", hls: "/index.m3u8", validFLV: true},
 		{name: "HLS fallback", hls: "/index.m3u8"},
 		{name: "stalled FLV leaves time for HLS", hls: "/index.m3u8", stall: true},
 		{name: "FLV only", validFLV: true},
+		{name: "requested HLS quality beats different FLV quality", hls: "/index.m3u8", validFLV: true, request: 250},
+		{name: "stalled preferred HLS leaves time for fallback FLV", hls: "/index.m3u8", validFLV: true, request: 250, stallHLS: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var flvReads, hlsReads atomic.Int32
@@ -75,6 +79,10 @@ func TestMixedLiveRoomFallsBackAfterInvalidFLVMirrors(t *testing.T) {
 					}
 				case "/index.m3u8":
 					hlsReads.Add(1)
+					if tc.stallHLS {
+						<-r.Context().Done()
+						return
+					}
 					io.WriteString(w, "#EXTM3U\n")
 				}
 			}))
@@ -90,20 +98,23 @@ func TestMixedLiveRoomFallsBackAfterInvalidFLVMirrors(t *testing.T) {
 			})
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
-			p, err := client.ResolveLive(ctx, 42, 10000)
+			p, err := client.ResolveLive(ctx, 42, tc.request)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !tc.validFLV {
+			if !tc.validFLV || tc.request == 250 && !tc.stallHLS {
 				if p.HLSURL != cdn.URL+tc.hls || p.Quality != 250 {
 					t.Fatalf("expected HLS fallback, got %+v", p)
 				}
+				if tc.request == 250 && flvReads.Load() != 0 {
+					t.Fatal("probed other qualities before the requested HLS source")
+				}
 				return
 			}
-			if p.HLSURL != "" || hlsReads.Load() != 0 || (tc.hls == "" && flvReads.Load() != 0) {
+			if p.HLSURL != "" || (hlsReads.Load() > 0) != tc.stallHLS || (tc.hls == "" && flvReads.Load() != 0) {
 				t.Fatalf("unexpected playback %+v; probed FLV=%d HLS=%d", p, flvReads.Load(), hlsReads.Load())
 			}
-			source, err := client.OpenLive(t.Context(), 42, 10000)
+			source, err := client.OpenLive(t.Context(), 42, tc.request)
 			if err != nil {
 				t.Fatal(err)
 			}

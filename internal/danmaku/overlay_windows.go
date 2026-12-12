@@ -1,7 +1,6 @@
 package danmaku
 
 import (
-	"cmp"
 	"context"
 	"log"
 	"runtime"
@@ -143,11 +142,6 @@ type sample struct {
 	when   time.Time
 	status potplayer.Status
 }
-type segmentResult struct {
-	index int
-	items []bili.Danmaku
-	err   error
-}
 type sprite struct {
 	item   bili.Danmaku
 	glyph  *glyph
@@ -180,6 +174,17 @@ func (c *canvas) discardSprites(items []sprite) {
 	for _, s := range items {
 		c.releaseGlyph(s.glyph)
 	}
+}
+
+func (c *canvas) hidden(items []sprite, last, at time.Duration, enabled bool, status potplayer.Status) ([]sprite, time.Duration) {
+	if !enabled || status == potplayer.Stopped {
+		c.discardSprites(items)
+		return nil, at - 250*time.Millisecond
+	}
+	if status == potplayer.Playing {
+		last = max(last, at-250*time.Millisecond)
+	}
+	return items, last
 }
 
 func createWindow(owner uintptr) uintptr {
@@ -492,9 +497,7 @@ func Show(ctx context.Context, player potplayer.Window, mediaTitle string, width
 	defer surface.close()
 	positions := make(chan sample, 1)
 	go samplePlayer(ctx, player, positions)
-	segments := make(map[int][]bili.Danmaku)
-	pending := make(map[int]bool)
-	retry := make(map[int]time.Time)
+	segments := make(segmentCache)
 	results := make(chan segmentResult, 4)
 	var clock playbackClock
 	var motion motionClock
@@ -526,17 +529,12 @@ func Show(ctx context.Context, player potplayer.Window, mediaTitle string, width
 		case measured := <-positions:
 			motion.setPlaying(measured.status == potplayer.Playing, time.Now())
 			if clock.observe(measured) {
+				segments.retain(1 + int(max(0, measured.at)/segmentDuration))
 				surface.discardSprites(items)
 				items, last = nil, measured.at-250*time.Millisecond
 			}
 		case result := <-results:
-			delete(pending, result.index)
-			if result.err != nil {
-				retry[result.index] = time.Now().Add(8 * time.Second)
-			} else {
-				slices.SortStableFunc(result.items, func(a, b bili.Danmaku) int { return cmp.Compare(a.At, b.At) })
-				segments[result.index] = result.items
-			}
+			segments.accept(result, time.Now())
 		case frameTime := <-frames.C:
 			now := time.Now()
 			var msg message
@@ -566,13 +564,21 @@ func Show(ctx context.Context, player potplayer.Window, mediaTitle string, width
 				frames.Reset(wantedPeriod)
 				period = wantedPeriod
 			}
+			movingAt := max(lastMotion, motion.position(frameTime))
+			lastMotion = movingAt
+			items = slices.DeleteFunc(items, func(s sprite) bool {
+				if s.expiry > movingAt {
+					return false
+				}
+				surface.releaseGlyph(s.glyph)
+				return true
+			})
 			if !visible {
 				if shown {
 					show.Call(window, 0)
 					shown = false
 				}
-				surface.discardSprites(items)
-				items, last = nil, clock.position(now)-250*time.Millisecond
+				items, last = surface.hidden(items, last, clock.position(now), enabled, clock.lastSample.status)
 				continue
 			}
 			if opacity != lastOpacity {
@@ -582,28 +588,8 @@ func Show(ctx context.Context, player potplayer.Window, mediaTitle string, width
 				}
 			}
 			at := clock.position(now)
-			movingAt := max(lastMotion, motion.position(frameTime))
-			lastMotion = movingAt
 			index := 1 + int(max(0, at)/segmentDuration)
-			for key := range segments {
-				if key < index-1 || key > index+1 {
-					delete(segments, key)
-				}
-			}
-			for _, i := range []int{index, index + 1} {
-				_, current := segments[i]
-				if current || pending[i] || now.Before(retry[i]) || len(pending) >= 4 {
-					continue
-				}
-				pending[i] = true
-				go func(index int) {
-					data, err := fetch(ctx, index)
-					select {
-					case results <- segmentResult{index, data, err}:
-					case <-ctx.Done():
-					}
-				}(i)
-			}
+			segments.load(ctx, index, now, fetch, results)
 			if now.After(nextGeometry) || !shown {
 				nextGeometry = now.Add(125 * time.Millisecond)
 				current := currentDisplay(owner)
@@ -634,20 +620,17 @@ func Show(ctx context.Context, player potplayer.Window, mediaTitle string, width
 					surface.blank = true
 				}
 			}
-			items = slices.DeleteFunc(items, func(s sprite) bool {
-				if s.expiry > movingAt {
-					return false
-				}
-				surface.releaseGlyph(s.glyph)
-				return true
-			})
 			prev := 1 + int(max(0, last)/segmentDuration)
-			if _, ok := segments[index]; !ok || at < last {
+			if !segments[index].ready || at < last {
 				surface.draw(window, items, movingAt)
 				continue
 			}
 			for i := max(prev, index-1); i <= index; i++ {
-				list := segments[i]
+				entry := segments[i]
+				if entry == nil {
+					continue
+				}
+				list := entry.items
 				first := sort.Search(len(list), func(n int) bool { return list[n].At > last })
 				for _, item := range list[first:] {
 					if item.At > at {

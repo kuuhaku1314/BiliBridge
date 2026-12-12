@@ -6,18 +6,39 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"bilibridge/internal/mp4"
 )
 
 func (s *Server) serveDASH(w http.ResponseWriter, r *http.Request, f *File, id, name string) {
+	video := s.base + "/v/" + id + "/" + url.PathEscape(name) + ".mp4"
+	serveManifest(w, r, f, name, video, s.AudioURL(video))
+}
+
+// ServePlaylistManifest uses stable playlist track URLs while keeping the index
+// ranges and initialization ranges of the currently published media.
+func (s *Server) ServePlaylistManifest(w http.ResponseWriter, r *http.Request, mediaURL, videoURL, audioURL string) {
+	mediaPath, local := strings.CutPrefix(mediaURL, s.base+"/v/")
+	id, _, ok := strings.Cut(mediaPath, "/")
+	s.mu.Lock()
+	f := s.files[id].file
+	s.mu.Unlock()
+	if !local || !ok || f == nil || f.audio == nil {
+		http.NotFound(w, r)
+		return
+	}
+	serveManifest(w, r, f, "playlist", videoURL, audioURL)
+}
+
+func serveManifest(w http.ResponseWriter, r *http.Request, f *File, name, videoURL, audioURL string) {
 	var manifest bytes.Buffer
 	manifest.WriteString(xml.Header)
 	fmt.Fprintf(&manifest, `<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" type="static" minBufferTime="PT1.5S" mediaPresentationDuration="PT%.3fS"><Period>`,
 		max(f.Layout.Duration, f.audio.Layout.Duration))
-	writeDASHTrack(&manifest, f.Layout, "video", s.base+"/v/"+id+"/"+url.PathEscape(name)+".mp4")
-	writeDASHTrack(&manifest, f.audio.Layout, "audio", s.base+"/audio/"+id+"/"+url.PathEscape(name)+".m4a")
+	writeDASHTrack(&manifest, f.Layout, "video", videoURL)
+	writeDASHTrack(&manifest, f.audio.Layout, "audio", audioURL)
 	manifest.WriteString("</Period></MPD>")
 	w.Header().Set("Content-Type", "application/dash+xml")
 	http.ServeContent(w, r, name+".mpd", time.Time{}, bytes.NewReader(manifest.Bytes()))

@@ -13,6 +13,14 @@
   pointer-events: none;
 }
 
+/* The login popover covers the right side of the narrow gap above episodes. */
+.bilibridge-toolbar-bangumi {
+  inset-inline: 0 auto;
+  inset-block-end: calc(100% + 2px);
+  flex-direction: row-reverse;
+  align-items: flex-end;
+}
+
 .bilibridge-toolbar-live {
   position: relative;
   inset: auto;
@@ -55,6 +63,10 @@
 
 .bilibridge-toolbar .bilibridge-status[hidden] {
   display: none;
+}
+
+.bilibridge-toolbar-bangumi .bilibridge-status {
+  max-width: min(640px, 65vw);
 }
 
 .bilibridge-toolbar-live .bilibridge-status {

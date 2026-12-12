@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"bilibridge/internal/bili"
+	"bilibridge/internal/stream"
 )
 
 const livePlaylistLimit = 1 << 20
@@ -47,20 +48,36 @@ func (d *desktop) serveLiveHLS(w http.ResponseWriter, r *http.Request, route, ba
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	d.proxyLiveHLS(w, r, base, stem, name, room, string(upstream), 12*time.Second)
+}
+
+func (d *desktop) proxyLiveHLS(w http.ResponseWriter, r *http.Request, base, stem, name string, room int64, upstream string, timeout time.Duration) {
+	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	deadline := time.AfterFunc(timeout, cancel)
+	defer deadline.Stop()
 	playlist := path.Ext(name) == ".m3u8"
 	method, byteRange := r.Method, r.Header.Get("Range")
 	if playlist {
 		method, byteRange = http.MethodGet, ""
 	}
-	resp, err := bili.FetchLiveMedia(ctx, room, method, string(upstream), byteRange)
+	resp, err := bili.FetchLiveMedia(ctx, room, method, upstream, byteRange)
 	if err != nil {
 		http.Error(w, "直播 HLS 线路暂时无法连接", http.StatusBadGateway)
 		return
 	}
+	playlist = playlist || strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "mpegurl")
+	if !playlist {
+		// Bound connection setup, then allow a healthy segment to stream for
+		// as long as it takes. Only stalled upstream reads should time out.
+		if !deadline.Stop() {
+			resp.Body.Close()
+			http.Error(w, "直播 HLS 线路暂时无法连接", http.StatusBadGateway)
+			return
+		}
+		resp.Body = stream.WithReadStallTimeout(resp.Body, cancel, timeout)
+	}
 	defer resp.Body.Close()
-	playlist = playlist || strings.Contains(resp.Header.Get("Content-Type"), "mpegurl")
 	if playlist && resp.StatusCode == http.StatusOK && method == http.MethodGet {
 		body, err := d.rewriteLivePlaylist(resp, base, stem)
 		if err != nil {
@@ -86,7 +103,11 @@ func (d *desktop) serveLiveHLS(w http.ResponseWriter, r *http.Request, route, ba
 	}
 	w.WriteHeader(resp.StatusCode)
 	if r.Method != http.MethodHead {
-		io.Copy(w, resp.Body)
+		if _, err := io.Copy(w, resp.Body); err != nil && r.Context().Err() == nil {
+			// The headers are already committed. Signal an interrupted stream
+			// even if the origin did not supply a Content-Length.
+			panic(http.ErrAbortHandler)
+		}
 	}
 }
 

@@ -29,30 +29,74 @@ async function readCookie(storeId) {
     .map(cookie => `${cookie.name}=${cookie.value}`).join("; ");
 }
 
-async function syncLogin(storeId) {
-  const cookie = await readCookie(storeId);
-  if (!cookie.startsWith("SESSDATA=")) {
-    return {ok: false, error: "请先在网页中登录 B 站"};
+const accounts = new Map();
+
+function accountForStore(storeId) {
+  let account = accounts.get(storeId);
+  if (!account) {
+    account = {revision: 0, pending: Promise.resolve(), overwrites: new Map()};
+    accounts.set(storeId, account);
   }
-  return chrome.runtime.sendNativeMessage(hostName, {action: "login", cookie});
+  return account;
+}
+
+// Native messages start separate processes. Wait for each account update to
+// finish before sending the next one from this store.
+function queueAccountUpdate(account, update) {
+  const result = account.pending.then(update);
+  account.pending = result.catch(() => {});
+  return result;
+}
+
+async function hasLoginTab(storeId) {
+  const [tabs, stores] = await Promise.all([
+    chrome.tabs.query({url: "https://www.bilibili.com/*"}),
+    chrome.cookies.getAllCookieStores()
+  ]);
+  const store = stores.find(entry => entry.id === storeId);
+  return tabs.some(tab => store?.tabIds.includes(tab.id) && tab.url && isLoginPage(new URL(tab.url)));
+}
+
+async function syncAccount(storeId, action) {
+  const account = accountForStore(storeId);
+  const revision = account.revision;
+  const cookie = await readCookie(storeId);
+  // A cookie insertion can be the result of a login completed in-page.
+  const nativeAction = action ?? (await hasLoginTab(storeId) ? "login" : "sync");
+  return queueAccountUpdate(account, () => {
+    if (revision !== account.revision) {
+      return {ok: false, error: "B 站登录状态已变更"};
+    }
+    if (action !== "sync" && !cookie.startsWith("SESSDATA=")) {
+      return {ok: false, error: "请先在网页中登录 B 站"};
+    }
+    return chrome.runtime.sendNativeMessage(hostName, {action: nativeAction, cookie});
+  });
 }
 
 // Login can finish inside the current page without a navigation.
-chrome.cookies.onChanged.addListener(({cookie, removed}) => {
-  if (removed || cookie.name !== "SESSDATA" || cookie.partitionKey ||
+chrome.cookies.onChanged.addListener(({cookie, removed, cause}) => {
+  if (cookie.name !== "SESSDATA" || cookie.partitionKey ||
       !["bilibili.com", "api.bilibili.com"].includes(cookie.domain.replace(/^\./, ""))) {
     return;
   }
-  (async () => {
-    const [tabs, stores] = await Promise.all([
-      chrome.tabs.query({url: "https://www.bilibili.com/*"}),
-      chrome.cookies.getAllCookieStores()
-    ]);
-    const store = stores.find(entry => entry.id === cookie.storeId);
-    if (store && tabs.some(tab => store.tabIds.includes(tab.id) && tab.url && isLoginPage(new URL(tab.url)))) {
-      await syncLogin(store.id);
-    }
-  })().catch(() => {});
+  const account = accountForStore(cookie.storeId);
+  account.revision++;
+  const scope = cookie.domain + "/" + cookie.path;
+  if (removed && cause === "overwrite") {
+    // Chrome follows this removal with an insertion at the same domain/path.
+    account.overwrites.set(scope, cookie.value);
+    return;
+  }
+  const previous = (removed && cookie.value) || account.overwrites.get(scope);
+  account.overwrites.delete(scope);
+  if (previous && (removed || previous !== cookie.value)) {
+    queueAccountUpdate(account, () =>
+      chrome.runtime.sendNativeMessage(hostName, {action: "logout", cookie: `SESSDATA=${previous}`}));
+  }
+  if (!removed && cookie.value) {
+    syncAccount(cookie.storeId).catch(() => {});
+  }
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -89,11 +133,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   (async () => {
     try {
       const storeId = await storeForTab(sender.tab.id);
-      if (message.action === "login") {
-        sendResponse(await syncLogin(storeId));
+      if (message.action !== "play") {
+        sendResponse(await syncAccount(storeId, message.action));
         return;
       }
-      const cookie = await readCookie(storeId);
+      // Opening the player can take seconds. Only take a consistent cookie
+      // snapshot here so playback never holds the account update queue.
+      const account = accountForStore(storeId);
+      let cookie, revision;
+      do {
+        revision = account.revision;
+        cookie = await readCookie(storeId);
+      } while (revision !== account.revision);
       const quality = message.quality;
       const validQuality = liveRoom ? Number.isInteger(quality) && quality > 0 && quality <= 30000 : qualities.has(quality);
       const block = message.action === "play" && !liveRoom ? message.danmakuBlock : undefined;

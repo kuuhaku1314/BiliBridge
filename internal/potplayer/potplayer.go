@@ -76,7 +76,8 @@ func FindExe() (string, error) {
 	return findExe(registryValue, associatedExecutable)
 }
 
-func isPlayerExe(path string) bool {
+// IsPlayerExe checks both detected and manually selected 64-bit player paths.
+func IsPlayerExe(path string) bool {
 	if !filepath.IsAbs(path) || !strings.EqualFold(filepath.Base(path), exeName) {
 		return false
 	}
@@ -103,12 +104,12 @@ func findExe(value func(registry.Key, string, string) string, associated func(st
 		}
 	}
 	for _, c := range candidates {
-		if isPlayerExe(c) {
+		if IsPlayerExe(c) {
 			return c, nil
 		}
 	}
 	for _, extension := range []string{".mp4", ".mkv"} {
-		if path := associated(extension); isPlayerExe(path) {
+		if path := associated(extension); IsPlayerExe(path) {
 			return path, nil
 		}
 	}
